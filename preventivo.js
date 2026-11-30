@@ -2785,6 +2785,27 @@ function montarPreventivo(app, opciones) {
       console.warn('[preventivo] registro incompleto desde cola:', equipoId, faltan.join(', '));
     }
 
+    // El límite de tipeo de cada pregunta numérica (mínimo y máximo del creador) se
+    // exige acá, no solo en la pantalla: el servidor no confía en lo que mandó el
+    // celular. Desde la cola se acepta igual, por la misma razón que arriba: la
+    // pantalla ya lo controló al cargarlo, y rechazarlo lo perdería.
+    const fuera = [];
+    for (const c of checklist) {
+      if (c.tipo_campo !== 'numero') continue;
+      const v = valorDe(respuestas, c);
+      if (v === undefined || v === null || v === '') continue;
+      const n = num(v);
+      if (n === null) { fuera.push(`${c.etiqueta}: tiene que ser un número`); continue; }
+      if (c.max !== null && n > c.max) fuera.push(`${c.etiqueta}: ${n} supera el máximo (${c.max}${c.unidad ? ' ' + c.unidad : ''})`);
+      else if (c.min !== null && n < c.min) fuera.push(`${c.etiqueta}: ${n} está por debajo del mínimo (${c.min}${c.unidad ? ' ' + c.unidad : ''})`);
+    }
+    if (fuera.length && norm(p.origen) !== 'cola') {
+      return res.status(400).json({ ok: false, error: 'Hay valores fuera del límite permitido: ' + fuera.join('; '), fuera_de_rango: fuera });
+    }
+    if (fuera.length) {
+      console.warn('[preventivo] valores fuera de límite desde cola:', equipoId, fuera.join('; '));
+    }
+
     const desvios = evaluarDisparos(checklist, respuestas, eq);
 
     const fecha = norm(p.fecha) || ahoraLocal();
