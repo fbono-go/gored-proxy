@@ -88,6 +88,11 @@ function guardia(req, res, next) {
   next();
 }
 
+// Los tickets que se cargan desde el portal pueden figurar a nombre de otra cuenta de Zammad
+// (otro id) aunque sea la misma persona: por eso también se reconoce a la gente por su nombre,
+// sin importar tildes, mayúsculas ni el orden (\"Bono Franco\" = \"Franco Bono\").
+const fichas = (txt) => norm(txt).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean).sort();
+
 // ============================================================ data.json (instituciones, lugares, personas)
 
 /** Convierte data.json en tablas para consultar rápido. Acepta {v,t} y {value,text}. */
@@ -107,7 +112,18 @@ function indexar(d) {
   // los supervisores son los referentes de cada sector, activos o históricos
   (d.sectores || []).forEach((s) => { if (s.ref_id) { nombre.set(s.ref_id, s.ref); rol.set(s.ref_id, 'Supervisor'); } });
   (d.referentes_historicos || []).forEach((r) => { nombre.set(r.id, r.nombre); rol.set(r.id, 'Supervisor'); });
-  return { inst, lugar, cat, nombre, rol, prov };
+  // nombre -> rol, para reconocer a la misma persona aunque venga con otro id
+  const porNombre = [];
+  nombre.forEach((n, id) => { const f = fichas(n); if (rol.has(id) && f.length) porNombre.push([f, rol.get(id)]); });
+  const rolPorNombre = (n) => {
+    const f = fichas(n); if (!f.length) return null;
+    for (const [g, r] of porNombre) {
+      const [corto, largo] = f.length <= g.length ? [f, g] : [g, f];
+      if (corto.length >= 2 && corto.every((x) => largo.includes(x))) return r;
+    }
+    return null;
+  };
+  return { inst, lugar, cat, nombre, rol, prov, rolPorNombre };
 }
 
 // ============================================================ Zammad
@@ -164,7 +180,7 @@ function compactar(t, usuarios, ix, personas, desconocidos) {
 
   const cli = usuarios[t.customer_id];
   const q = nombreDe(cli) || ('Usuario ' + t.customer_id);
-  const rolQ = ix.rol.get(Number(t.customer_id)) || null;
+  const rolQ = ix.rol.get(Number(t.customer_id)) || ix.rolPorNombre(q) || null;
   if (rolQ) personas[q] = rolQ;
 
   const owner = Number(t.owner_id);
@@ -173,7 +189,7 @@ function compactar(t, usuarios, ix, personas, desconocidos) {
 
   // Quien atiende es interno solo si es un oficial o supervisor conocido (o figura en GERENCIA_OFICIALES);
   // cualquier otro es una empresa externa, aunque ya no figure en data.json (por ejemplo un proveedor dado de baja).
-  let interno = sinOwner || ix.rol.has(owner);
+  let interno = sinOwner || ix.rol.has(owner) || (!ix.prov.has(owner) && !!ix.rolPorNombre(o));
   if (!interno && propios().has(o.toLowerCase())) interno = true;
   if (!interno && !ix.prov.has(owner)) desconocidos.set(o, (desconocidos.get(o) || 0) + 1);
 
