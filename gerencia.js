@@ -111,20 +111,21 @@ function indexar(d) {
 // ============================================================ Zammad
 
 /**
- * Todos los tickets creados desde `desdeIso`, de a 200 por página y ordenados por
- * fecha para que la paginación sea estable. Devuelve también los usuarios que
+ * Todos los tickets creados desde `desdeIso`, de a 200 por página y ordenados del
+ * más nuevo al más viejo: si Zammad corta antes de tiempo, lo que se pierde es lo más antiguo. Devuelve también los usuarios que
  * Zammad adjunta a cada página (nombre de quien pidió y de quien atiende).
  */
 async function buscarTickets(zammadUrl, headers, desdeIso) {
   const tickets = [], usuarios = {};
-  let truncado = false;
+  let truncado = false, paginas = 0;
   for (let pagina = 1; ; pagina++) {
     if (pagina > MAX_PAGINAS) { truncado = true; break; }
     const url = `${zammadUrl}/api/v1/tickets/search?query=${encodeURIComponent('created_at:>' + desdeIso)}` +
-                `&page=${pagina}&per_page=${POR_PAGINA}&sort_by=created_at&order_by=asc`;
+                `&page=${pagina}&per_page=${POR_PAGINA}&sort_by=created_at&order_by=desc`;
     const r = await fetch(url, { headers });
     if (!r.ok) throw new Error('Zammad respondió ' + r.status);
     const data = await r.json();
+    paginas = pagina;
     const assets = data.assets || {};
     const porId = assets.Ticket || {};
     const ids = Array.isArray(data.tickets) ? data.tickets : [];
@@ -132,7 +133,7 @@ async function buscarTickets(zammadUrl, headers, desdeIso) {
     for (const id of ids) if (porId[id]) tickets.push(porId[id]);
     if (ids.length < POR_PAGINA) break;
   }
-  return { tickets, usuarios, truncado };
+  return { tickets, usuarios, truncado, paginas };
 }
 
 const nombreDe = (u) => {
@@ -211,7 +212,7 @@ function montar(app, opts) {
     const { ix } = await leerData();
     const d = new Date(); d.setMonth(d.getMonth() - meses); d.setDate(1);
     const desde = d.toISOString().slice(0, 10);
-    const { tickets, usuarios, truncado } = await buscarTickets(zammadUrl, headers, desde);
+    const { tickets, usuarios, truncado, paginas } = await buscarTickets(zammadUrl, headers, desde);
     const personas = {};
     const filas = tickets.map((t) => compactar(t, usuarios, ix, personas)).filter(Boolean);
 
@@ -219,7 +220,10 @@ function montar(app, opts) {
     const ids = [...new Set(filas.map((f) => f.i).filter(Boolean))];
     const instituciones = ids.map((id) => ({ id, nombre: ix.inst.get(id) || ('Institución ' + id) }))
       .sort((a, b) => a.nombre.localeCompare(b.nombre));
-    return { ok: true, generado: Date.now(), meses, desde, truncado, total: filas.length, instituciones, personas, tickets: filas };
+    const cs = filas.map((f) => f.c);
+    const diag = { paginas, recibidos: tickets.length, descartados: tickets.length - filas.length,
+      masNuevo: cs.length ? Math.max(...cs) : null, masViejo: cs.length ? Math.min(...cs) : null };
+    return { ok: true, generado: Date.now(), meses, desde, truncado, diag, total: filas.length, instituciones, personas, tickets: filas };
   }
 
   app.get(`${base}/tickets`, guardia, asinc(async (req, res) => {
