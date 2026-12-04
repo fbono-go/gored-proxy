@@ -93,6 +93,11 @@ function guardia(req, res, next) {
 // sin importar tildes, mayúsculas ni el orden (\"Bono Franco\" = \"Franco Bono\").
 const fichas = (txt) => norm(txt).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean).sort();
 
+// Apodos o nombres abreviados con que Zammad puede traer a alguien de mantenimiento.
+// Se suman con la variable GERENCIA_ALIAS en Render: "Ed Molina=Elio Molina;Fran Bono=Franco Bono"
+const ALIAS_BASE = 'Ed Molina=Elio Molina';
+const alias = () => new Map(`${ALIAS_BASE};${process.env.GERENCIA_ALIAS || ''}`.split(';').map((p) => p.split('=').map((x) => fichas(x).join(' '))).filter((p) => p.length === 2 && p[0] && p[1]));
+
 // ============================================================ data.json (instituciones, lugares, personas)
 
 /** Convierte data.json en tablas para consultar rápido. Acepta {v,t} y {value,text}. */
@@ -116,7 +121,8 @@ function indexar(d) {
   const porNombre = [];
   nombre.forEach((n, id) => { const f = fichas(n); if (rol.has(id) && f.length) porNombre.push([f, rol.get(id)]); });
   const rolPorNombre = (n) => {
-    const f = fichas(n); if (!f.length) return null;
+    let f = fichas(n); if (!f.length) return null;
+    const real = alias().get(f.join(' ')); if (real) f = fichas(real);
     for (const [g, r] of porNombre) {
       const [corto, largo] = f.length <= g.length ? [f, g] : [g, f];
       if (corto.length >= 2 && corto.every((x) => largo.includes(x))) return r;
