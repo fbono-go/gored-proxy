@@ -41,6 +41,8 @@ const ESTADO = { 1: 1, 2: 2, 3: 3, 4: 4, 7: 3 };
 const norm = (x) => String(x === undefined || x === null ? '' : x).trim();
 const hash = (t) => crypto.createHash('sha256').update(String(t)).digest();
 const ms = (iso) => { const t = Date.parse(iso || ''); return Number.isNaN(t) ? null : t; };
+/** Nombres (separados por coma) de ex-oficiales que deben contar como personal propio. */
+const propios = () => new Set(String(process.env.GERENCIA_OFICIALES || '').split(',').map((x) => x.trim().toLowerCase()).filter(Boolean));
 const sinCodigo = (txt) => norm(txt).replace(/\s*\([^)]*\)\s*$/, '');
 
 // ============================================================ acceso
@@ -149,7 +151,7 @@ const nombreDe = (u) => {
  *   q quien lo pidió · qm 1 si es de mantenimiento (oficial o supervisor)
  *   t 1 si lo atiende un proveedor · o quien lo atiende
  */
-function compactar(t, usuarios, ix, personas) {
+function compactar(t, usuarios, ix, personas, desconocidos) {
   const s = ESTADO[t.state_id];
   if (!s) return null;
   const c = ms(t.created_at);
@@ -169,11 +171,17 @@ function compactar(t, usuarios, ix, personas) {
   const sinOwner = !owner || owner === 1;     // en Zammad el usuario 1 es "sin asignar"
   const o = sinOwner ? SIN_ASIGNAR : (ix.nombre.get(owner) || nombreDe(usuarios[owner]) || ('Agente ' + owner));
 
+  // Quien atiende es interno solo si es un oficial o supervisor conocido (o figura en GERENCIA_OFICIALES);
+  // cualquier otro es una empresa externa, aunque ya no figure en data.json (por ejemplo un proveedor dado de baja).
+  let interno = sinOwner || ix.rol.has(owner);
+  if (!interno && propios().has(o.toLowerCase())) interno = true;
+  if (!interno && !ix.prov.has(owner)) desconocidos.set(o, (desconocidos.get(o) || 0) + 1);
+
   return {
     n: t.number || String(t.id),
     c, r: ms(t.first_response_at), x: ms(t.close_at), s,
     i: norm(t.facility !== undefined && t.facility !== null && t.facility !== '' ? t.facility : t.organization_id),
-    cc, k, q, qm: rolQ ? 1 : 0, t: !sinOwner && ix.prov.has(owner) ? 1 : 0, o,
+    cc, k, q, qm: rolQ ? 1 : 0, t: interno ? 0 : 1, o,
   };
 }
 
@@ -213,8 +221,8 @@ function montar(app, opts) {
     const d = new Date(); d.setMonth(d.getMonth() - meses); d.setDate(1);
     const desde = d.toISOString().slice(0, 10);
     const { tickets, usuarios, truncado, paginas } = await buscarTickets(zammadUrl, headers, desde);
-    const personas = {};
-    const filas = tickets.map((t) => compactar(t, usuarios, ix, personas)).filter(Boolean);
+    const personas = {}, desconocidos = new Map();
+    const filas = tickets.map((t) => compactar(t, usuarios, ix, personas, desconocidos)).filter(Boolean);
 
     // instituciones: las de data.json y, si aparece alguna que no está, con su número
     const ids = [...new Set(filas.map((f) => f.i).filter(Boolean))];
@@ -222,6 +230,7 @@ function montar(app, opts) {
       .sort((a, b) => a.nombre.localeCompare(b.nombre));
     const cs = filas.map((f) => f.c);
     const diag = { paginas, recibidos: tickets.length, descartados: tickets.length - filas.length,
+      sinClasificar: [...desconocidos].sort((a, b) => b[1] - a[1]).slice(0, 20).map(([nombre, tickets]) => ({ nombre, tickets })),
       masNuevo: cs.length ? Math.max(...cs) : null, masViejo: cs.length ? Math.min(...cs) : null };
     return { ok: true, generado: Date.now(), meses, desde, truncado, diag, total: filas.length, instituciones, personas, tickets: filas };
   }
