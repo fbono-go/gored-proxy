@@ -2478,6 +2478,24 @@ function montarPreventivo(app, opciones) {
     res.json({ ok: true, tipos });
   }));
 
+  // --- panel gerencial: todos los equipos, una fila corta por equipo ------
+  // Solo lectura. Usa la guardia del panel (GERENCIA_CLAVE o ADMIN_CLAVE), no la del preventivo.
+  app.get(`${base}/gerencia`, require('./gerencia').guardia, asinc(async (req, res) => {
+    const d = await datos(false);
+    const equipos = d.equipos
+      .filter((e) => norm(e.estado_equipo) !== 'fuera_servicio')
+      .map((e) => {
+        const v = equipoConEstado(d, e, d.porEstado, undefined);
+        const info = tipoInfo(d, v.tipo);
+        return {
+          id: v.equipo_id, tp: info ? info.nombre : v.tipo, i: v.institucion_id, n: v.institucion, z: v.lugar,
+          u: v.ubicacion_detalle, r: v.empresa || v.responsable, ult: v.ultimo_preventivo || '',
+          prox: v.proximo_venc || '', dias: v.dias_restantes, s: (v.semaforo || 'gris')[0],
+        };
+      });
+    res.json({ ok: true, generado: Date.now(), total: equipos.length, equipos });
+  }));
+
   // --- inventario de una institución (lo que se cachea en el celular) ----
   app.get(`${base}/inventario`, auth, asinc(async (req, res) => {
     const institucion = num(req.query.institucion);

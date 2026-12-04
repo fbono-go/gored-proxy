@@ -1497,6 +1497,8 @@ async function crearTicketProgramado(datos, autor) {
 const { montarProgramados } = require('./programados');
 montarProgramados(app, { crearTicket: crearTicketProgramado, verificarPortal });
 
+require('./gerencia').montar(app, { zammadUrl: ZAMMAD_URL, headers: HEADERS });
+
 const PORT = process.env.PORT || 3000;
 
 // URL pública del proxy (para el keep-alive). En Render se setea sola con RENDER_EXTERNAL_URL.

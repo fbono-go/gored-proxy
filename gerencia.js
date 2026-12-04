@@ -1,0 +1,265 @@
+/**
+ * Panel gerencial: los números reales que muestra gerencia.html.
+ *
+ * Solo lectura. Trae los tickets de Zammad, los resume en una forma compacta
+ * (una fila corta por ticket) y los entrega al panel, que arma todos los
+ * gráficos en el navegador. Así cada clic del gerente responde al instante y
+ * no vuelve a consultar a Zammad.
+ *
+ * ACCESO: header  Authorization: Clave xxx   (el único header propio que el CORS
+ * de server.js ya permite). Acepta dos claves, ambas variables de entorno en Render:
+ *     GERENCIA_CLAVE   la que se le da a gerencia: solo sirve para mirar este panel
+ *     ADMIN_CLAVE      la de administración (ya existe)
+ * Sin ninguna de las dos, todo responde 503: cerrado por defecto.
+ *
+ * RUTAS
+ *     GET /api/gerencia/tickets?meses=12[&fresco=1]
+ *     GET /api/gerencia/diagnostico      qué campos trae un ticket de Zammad (sin nombres ni mails)
+ *
+ * El preventivo lo entrega preventivo.js en GET /api/preventivo/gerencia, que usa
+ * la misma guardia (exportada acá).
+ */
+
+'use strict';
+
+const crypto = require('crypto');
+
+const DATA_URL = 'https://fbono-go.github.io/App-Ticket/data.json';
+const TTL_DATA_MS = 30 * 60e3;
+const TTL_TICKETS_MS = 5 * 60e3;
+const MIN_REFRESCO_MS = 60e3;
+const POR_PAGINA = 200;          // Zammad corta en 200 aunque se pida más
+const MAX_PAGINAS = 50;          // Elasticsearch no pagina más allá de ~10.000 resultados
+const MAX_FALLOS = 10;
+const BLOQUEO_MS = 15 * 60e3;
+const SIN_ASIGNAR = 'Sin asignar';
+
+// Estados de Zammad que se muestran: 1 nuevo, 2 abierto, 3 pendiente, 4 cerrado, 7 pendiente de cierre.
+// 5 (fusionado) y 6 (eliminado) no son trabajo real y se descartan.
+const ESTADO = { 1: 1, 2: 2, 3: 3, 4: 4, 7: 3 };
+
+const norm = (x) => String(x === undefined || x === null ? '' : x).trim();
+const hash = (t) => crypto.createHash('sha256').update(String(t)).digest();
+const ms = (iso) => { const t = Date.parse(iso || ''); return Number.isNaN(t) ? null : t; };
+const sinCodigo = (txt) => norm(txt).replace(/\s*\([^)]*\)\s*$/, '');
+
+// ============================================================ acceso
+
+const fallos = new Map();   // ip -> { n, hasta }
+
+function claves() {
+  return [process.env.GERENCIA_CLAVE, process.env.ADMIN_CLAVE].map(norm).filter(Boolean);
+}
+
+/** Recorre todas las claves aunque ya haya encontrado una: el tiempo no delata nada. */
+function claveValida(txt) {
+  if (!txt) return false;
+  const h = hash(txt);
+  let ok = false;
+  for (const c of claves()) if (crypto.timingSafeEqual(h, hash(c))) ok = true;
+  return ok;
+}
+
+/** La IP real es la última de X-Forwarded-For: la agrega Render; las anteriores las inventa el cliente. */
+function ipDe(req) {
+  const partes = String(req.headers['x-forwarded-for'] || '').split(',').map((x) => x.trim()).filter(Boolean);
+  return partes[partes.length - 1] || req.ip || 'desconocida';
+}
+
+function guardia(req, res, next) {
+  res.set('Cache-Control', 'no-store');
+  if (!claves().length) {
+    return res.status(503).json({ ok: false, error: 'Falta configurar GERENCIA_CLAVE en Render' });
+  }
+  const ip = ipDe(req), f = fallos.get(ip);
+  if (f && f.hasta > Date.now()) {
+    return res.status(429).json({ ok: false, error: 'Demasiados intentos. Probá de nuevo en 15 minutos.' });
+  }
+  const m = String(req.get('authorization') || '').match(/^Clave\s+(.+)$/i);
+  if (!m || !claveValida(m[1].trim())) {
+    if (fallos.size > 5000) for (const [k, v] of fallos) if (!(v.hasta > Date.now())) fallos.delete(k);
+    const n = (f && !f.hasta ? f.n : 0) + 1;
+    fallos.set(ip, { n, hasta: n >= MAX_FALLOS ? Date.now() + BLOQUEO_MS : 0 });
+    return res.status(401).json({ ok: false, error: 'Clave incorrecta' });
+  }
+  fallos.delete(ip);
+  next();
+}
+
+// ============================================================ data.json (instituciones, lugares, personas)
+
+/** Convierte data.json en tablas para consultar rápido. Acepta {v,t} y {value,text}. */
+function indexar(d) {
+  const par = (x) => [norm(x.v !== undefined ? x.v : x.value), norm(x.t !== undefined ? x.t : x.text)];
+  const inst = new Map((d.instituciones || []).map(par));
+  const lugar = new Map();
+  Object.values(d.lugares_por_institucion || {}).forEach((a) => (a || []).forEach((x) => { const [v, t] = par(x); lugar.set(v, sinCodigo(t)); }));
+  const cat = new Map();
+  Object.values(d.categorias_por_area || {}).forEach((a) => (a || []).forEach((x) => { const [v, t] = par(x); cat.set(v, t); }));
+
+  const nombre = new Map(), rol = new Map(), prov = new Set();
+  (d.usuarios_derivables || []).forEach((u) => {
+    nombre.set(u.id, u.nombre);
+    if (u.tipo === 'Proveedor') prov.add(u.id); else rol.set(u.id, 'Oficial');
+  });
+  // los supervisores son los referentes de cada sector, activos o históricos
+  (d.sectores || []).forEach((s) => { if (s.ref_id) { nombre.set(s.ref_id, s.ref); rol.set(s.ref_id, 'Supervisor'); } });
+  (d.referentes_historicos || []).forEach((r) => { nombre.set(r.id, r.nombre); rol.set(r.id, 'Supervisor'); });
+  return { inst, lugar, cat, nombre, rol, prov };
+}
+
+// ============================================================ Zammad
+
+/**
+ * Todos los tickets creados desde `desdeIso`, de a 200 por página y ordenados por
+ * fecha para que la paginación sea estable. Devuelve también los usuarios que
+ * Zammad adjunta a cada página (nombre de quien pidió y de quien atiende).
+ */
+async function buscarTickets(zammadUrl, headers, desdeIso) {
+  const tickets = [], usuarios = {};
+  let truncado = false;
+  for (let pagina = 1; ; pagina++) {
+    if (pagina > MAX_PAGINAS) { truncado = true; break; }
+    const url = `${zammadUrl}/api/v1/tickets/search?query=${encodeURIComponent('created_at:>' + desdeIso)}` +
+                `&page=${pagina}&per_page=${POR_PAGINA}&sort_by=created_at&order_by=asc`;
+    const r = await fetch(url, { headers });
+    if (!r.ok) throw new Error('Zammad respondió ' + r.status);
+    const data = await r.json();
+    const assets = data.assets || {};
+    const porId = assets.Ticket || {};
+    const ids = Array.isArray(data.tickets) ? data.tickets : [];
+    Object.assign(usuarios, assets.User || {});
+    for (const id of ids) if (porId[id]) tickets.push(porId[id]);
+    if (ids.length < POR_PAGINA) break;
+  }
+  return { tickets, usuarios, truncado };
+}
+
+const nombreDe = (u) => {
+  if (!u) return '';
+  const n = `${norm(u.firstname)} ${norm(u.lastname)}`.trim();
+  return n || norm(u.email) || '';
+};
+
+/**
+ * Una fila corta por ticket:
+ *   c creado · r primera respuesta · x cerrado (milisegundos) · s estado (1 a 4)
+ *   i id de institución · cc centro de costo · k categoría
+ *   q quien lo pidió · qm 1 si es de mantenimiento (oficial o supervisor)
+ *   t 1 si lo atiende un proveedor · o quien lo atiende
+ */
+function compactar(t, usuarios, ix, personas) {
+  const s = ESTADO[t.state_id];
+  if (!s) return null;
+  const c = ms(t.created_at);
+  if (c === null) return null;
+
+  // el centro de costo puede venir como id (se traduce con data.json) o ya como texto
+  const crudo = [t.cost_center, t.code, t.place, t.lugar].map(norm).find(Boolean) || '';
+  const cc = ix.lugar.get(crudo) || sinCodigo(crudo) || 'Sin centro de costo';
+  const k = ix.cat.get(norm(t.category)) || norm(t.category) || 'Sin categoría';
+
+  const cli = usuarios[t.customer_id];
+  const q = nombreDe(cli) || ('Usuario ' + t.customer_id);
+  const rolQ = ix.rol.get(Number(t.customer_id)) || null;
+  if (rolQ) personas[q] = rolQ;
+
+  const owner = Number(t.owner_id);
+  const sinOwner = !owner || owner === 1;     // en Zammad el usuario 1 es "sin asignar"
+  const o = sinOwner ? SIN_ASIGNAR : (ix.nombre.get(owner) || nombreDe(usuarios[owner]) || ('Agente ' + owner));
+
+  return {
+    n: t.number || String(t.id),
+    c, r: ms(t.first_response_at), x: ms(t.close_at), s,
+    i: norm(t.facility !== undefined && t.facility !== null && t.facility !== '' ? t.facility : t.organization_id),
+    cc, k, q, qm: rolQ ? 1 : 0, t: !sinOwner && ix.prov.has(owner) ? 1 : 0, o,
+  };
+}
+
+// ============================================================ montaje
+
+function montar(app, opts) {
+  const zammadUrl = opts.zammadUrl, headers = opts.headers;
+  const dataUrl = opts.dataUrl || DATA_URL;
+  const base = opts.base || '/api/gerencia';
+
+  const asinc = (fn) => (req, res) => {
+    Promise.resolve(fn(req, res)).catch((err) => {
+      console.error('[gerencia]', req.path, err && err.message);
+      res.status(500).json({ ok: false, error: err && err.message ? err.message : String(err) });
+    });
+  };
+
+  let dataCache = null;                       // { t, ix, instituciones }
+  async function leerData() {
+    if (dataCache && Date.now() - dataCache.t < TTL_DATA_MS) return dataCache;
+    try {
+      const r = await fetch(dataUrl);
+      if (!r.ok) throw new Error('data.json respondió ' + r.status);
+      dataCache = { t: Date.now(), ix: indexar(await r.json()) };
+    } catch (e) {
+      if (!dataCache) throw e;                // si ya había una copia, se sigue con ella
+      console.error('[gerencia] data.json:', e.message);
+      dataCache.t = Date.now() - TTL_DATA_MS + 60e3;   // reintenta en un minuto
+    }
+    return dataCache;
+  }
+
+  const cacheTickets = new Map();             // meses -> { t, promesa|valor }
+
+  async function construir(meses) {
+    const { ix } = await leerData();
+    const d = new Date(); d.setMonth(d.getMonth() - meses); d.setDate(1);
+    const desde = d.toISOString().slice(0, 10);
+    const { tickets, usuarios, truncado } = await buscarTickets(zammadUrl, headers, desde);
+    const personas = {};
+    const filas = tickets.map((t) => compactar(t, usuarios, ix, personas)).filter(Boolean);
+
+    // instituciones: las de data.json y, si aparece alguna que no está, con su número
+    const ids = [...new Set(filas.map((f) => f.i).filter(Boolean))];
+    const instituciones = ids.map((id) => ({ id, nombre: ix.inst.get(id) || ('Institución ' + id) }))
+      .sort((a, b) => a.nombre.localeCompare(b.nombre));
+    return { ok: true, generado: Date.now(), meses, desde, truncado, total: filas.length, instituciones, personas, tickets: filas };
+  }
+
+  app.get(`${base}/tickets`, guardia, asinc(async (req, res) => {
+    const meses = Math.min(24, Math.max(1, parseInt(req.query.meses, 10) || 12));
+    const previo = cacheTickets.get(meses);
+    const vigente = previo && Date.now() - previo.t < TTL_TICKETS_MS;
+    const forzar = req.query.fresco === '1' && previo && Date.now() - previo.t > MIN_REFRESCO_MS;
+    if (vigente && !forzar) return res.json(await previo.promesa);
+
+    const promesa = construir(meses);                  // quien llega mientras tanto espera la misma consulta
+    cacheTickets.set(meses, { t: Date.now(), promesa });
+    try {
+      res.json(await promesa);
+    } catch (e) {
+      cacheTickets.delete(meses);                      // un error no se guarda
+      throw e;
+    }
+  }));
+
+  // Para ajustar el mapeo la primera vez: qué campos trae un ticket y qué valores toman.
+  // No devuelve nombres, mails ni textos de los tickets.
+  app.get(`${base}/diagnostico`, guardia, asinc(async (req, res) => {
+    const url = `${zammadUrl}/api/v1/tickets/search?query=${encodeURIComponent('created_at:>2020-01-01')}&page=1&per_page=20&sort_by=created_at&order_by=desc`;
+    const r = await fetch(url, { headers });
+    if (!r.ok) throw new Error('Zammad respondió ' + r.status);
+    const data = await r.json();
+    const lista = (data.tickets || []).map((id) => (data.assets.Ticket || {})[id]).filter(Boolean);
+    const campos = {};
+    for (const t of lista) for (const [k, v] of Object.entries(t)) {
+      if (!campos[k]) campos[k] = { tipo: v === null ? 'null' : typeof v, vacios: 0, ejemplos: new Set() };
+      if (v === null || v === '') campos[k].vacios++;
+      else if (['facility', 'code', 'place', 'cost_center', 'lugar', 'category', 'subcategory', 'sector', 'floor',
+        'state_id', 'priority_id', 'owner_id', 'group_id', 'organization_id'].includes(k) && campos[k].ejemplos.size < 4) campos[k].ejemplos.add(v);
+    }
+    const salida = {};
+    for (const [k, v] of Object.entries(campos)) salida[k] = { tipo: v.tipo, vacios: v.vacios, ejemplos: [...v.ejemplos] };
+    const { ix } = await leerData();
+    res.json({ ok: true, tickets_revisados: lista.length, campos: salida,
+      data_json: { instituciones: ix.inst.size, lugares: ix.lugar.size, categorias: ix.cat.size, personas: ix.nombre.size, proveedores: ix.prov.size } });
+  }));
+}
+
+module.exports = { montar, guardia, _interno: { indexar, compactar, sinCodigo, buscarTickets, claveValida } };
