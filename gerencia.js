@@ -140,7 +140,7 @@ function indexar(d) {
  * Zammad adjunta a cada página (nombre de quien pidió y de quien atiende).
  */
 async function buscarTickets(zammadUrl, headers, desdeIso) {
-  const tickets = [], usuarios = {};
+  const tickets = [], usuarios = {}, roles = {};
   let truncado = false, paginas = 0;
   for (let pagina = 1; ; pagina++) {
     if (pagina > MAX_PAGINAS) { truncado = true; break; }
@@ -154,10 +154,11 @@ async function buscarTickets(zammadUrl, headers, desdeIso) {
     const porId = assets.Ticket || {};
     const ids = Array.isArray(data.tickets) ? data.tickets : [];
     Object.assign(usuarios, assets.User || {});
+    Object.assign(roles, assets.Role || {});
     for (const id of ids) if (porId[id]) tickets.push(porId[id]);
     if (ids.length < POR_PAGINA) break;
   }
-  return { tickets, usuarios, truncado, paginas };
+  return { tickets, usuarios, roles, truncado, paginas };
 }
 
 const nombreDe = (u) => {
@@ -173,7 +174,7 @@ const nombreDe = (u) => {
  *   q quien lo pidió · qm 1 si es de mantenimiento (oficial o supervisor)
  *   t 1 si lo atiende un proveedor · o quien lo atiende
  */
-function compactar(t, usuarios, ix, personas, desconocidos) {
+function compactar(t, usuarios, ix, personas, desconocidos, zr, dudosos) {
   const s = ESTADO[t.state_id];
   if (!s) return null;
   const c = ms(t.created_at);
@@ -186,8 +187,8 @@ function compactar(t, usuarios, ix, personas, desconocidos) {
 
   const cli = usuarios[t.customer_id];
   const q = nombreDe(cli) || ('Usuario ' + t.customer_id);
-  const rolQ = ix.rol.get(Number(t.customer_id)) || ix.rolPorNombre(q) || null;
-  if (rolQ) personas[q] = rolQ;
+  const rolQ = zr(cli) || ix.rol.get(Number(t.customer_id)) || ix.rolPorNombre(q) || null;
+  if (rolQ) personas[q] = rolQ; else dudosos.set(q, (dudosos.get(q) || 0) + 1);
 
   const owner = Number(t.owner_id);
   const sinOwner = !owner || owner === 1;     // en Zammad el usuario 1 es "sin asignar"
@@ -195,7 +196,7 @@ function compactar(t, usuarios, ix, personas, desconocidos) {
 
   // Quien atiende es interno solo si es un oficial o supervisor conocido (o figura en GERENCIA_OFICIALES);
   // cualquier otro es una empresa externa, aunque ya no figure en data.json (por ejemplo un proveedor dado de baja).
-  let interno = sinOwner || ix.rol.has(owner) || (!ix.prov.has(owner) && !!ix.rolPorNombre(o));
+  let interno = sinOwner || !!zr(usuarios[owner]) || ix.rol.has(owner) || (!ix.prov.has(owner) && !!ix.rolPorNombre(o));
   if (!interno && propios().has(o.toLowerCase())) interno = true;
   if (!interno && !ix.prov.has(owner)) desconocidos.set(o, (desconocidos.get(o) || 0) + 1);
 
@@ -204,6 +205,20 @@ function compactar(t, usuarios, ix, personas, desconocidos) {
     c, r: ms(t.first_response_at), x: ms(t.close_at), s,
     i: norm(t.facility !== undefined && t.facility !== null && t.facility !== '' ? t.facility : t.organization_id),
     cc, k, q, qm: rolQ ? 1 : 0, t: interno ? 0 : 1, o,
+  };
+}
+
+/**
+ * Rol que Zammad tiene cargado en el usuario: un rol cuyo nombre diga "supervisor" u "oficial".
+ * Los nombres de los roles llegan en los datos de los tickets o, si no, de /api/v1/roles.
+ */
+function rolDeZammad(nombresRol) {
+  return (u) => {
+    if (!u || !Array.isArray(u.role_ids)) return null;
+    const n = u.role_ids.map((id) => String(nombresRol.get(Number(id)) || '').toLowerCase());
+    if (n.some((x) => x.includes('supervisor'))) return 'Supervisor';
+    if (n.some((x) => x.includes('oficial'))) return 'Oficial';
+    return null;
   };
 }
 
@@ -236,15 +251,32 @@ function montar(app, opts) {
     return dataCache;
   }
 
+  let rolesCache = null;                      // { t, mapa } — nombres de los roles de Zammad
+  async function nombresRol(deAssets) {
+    const mapa = new Map(Object.values(deAssets || {}).map((r) => [Number(r.id), norm(r.name)]));
+    if (mapa.size) return mapa;
+    if (rolesCache && Date.now() - rolesCache.t < TTL_DATA_MS) return rolesCache.mapa;
+    try {
+      const r = await fetch(`${zammadUrl}/api/v1/roles`, { headers });
+      if (r.ok) (await r.json()).forEach((x) => mapa.set(Number(x.id), norm(x.name)));
+    } catch (e) { console.error('[gerencia] roles:', e.message); }
+    rolesCache = { t: Date.now(), mapa };
+    return mapa;
+  }
+
   const cacheTickets = new Map();             // meses -> { t, promesa|valor }
 
   async function construir(meses) {
     const { ix } = await leerData();
     const d = new Date(); d.setMonth(d.getMonth() - meses); d.setDate(1);
     const desde = d.toISOString().slice(0, 10);
-    const { tickets, usuarios, truncado, paginas } = await buscarTickets(zammadUrl, headers, desde);
-    const personas = {}, desconocidos = new Map();
-    const filas = tickets.map((t) => compactar(t, usuarios, ix, personas, desconocidos)).filter(Boolean);
+    const { tickets, usuarios, roles, truncado, paginas } = await buscarTickets(zammadUrl, headers, desde);
+    const nr = await nombresRol(roles);
+    const personas = {}, desconocidos = new Map(), dudosos = new Map();
+    const filas = tickets.map((t) => compactar(t, usuarios, ix, personas, desconocidos, rolDeZammad(nr), dudosos)).filter(Boolean);
+    // cuántos usuarios hay por rol de Zammad: sirve para ver si el rol "oficial"/"supervisor" existe con ese nombre
+    const porRol = new Map();
+    Object.values(usuarios).forEach((u) => (u.role_ids || []).forEach((id) => { const n = nr.get(Number(id)) || ('rol ' + id); porRol.set(n, (porRol.get(n) || 0) + 1); }));
 
     // instituciones: las de data.json y, si aparece alguna que no está, con su número
     const ids = [...new Set(filas.map((f) => f.i).filter(Boolean))];
@@ -253,6 +285,8 @@ function montar(app, opts) {
     const cs = filas.map((f) => f.c);
     const diag = { paginas, recibidos: tickets.length, descartados: tickets.length - filas.length,
       sinClasificar: [...desconocidos].sort((a, b) => b[1] - a[1]).slice(0, 20).map(([nombre, tickets]) => ({ nombre, tickets })),
+      rolesZammad: [...porRol].map(([nombre, usuarios]) => ({ nombre, usuarios })),
+      solicitantesComoInstitucion: [...dudosos].sort((a, b) => b[1] - a[1]).slice(0, 30).map(([nombre, tickets]) => ({ nombre, tickets })),
       masNuevo: cs.length ? Math.max(...cs) : null, masViejo: cs.length ? Math.min(...cs) : null };
     return { ok: true, generado: Date.now(), meses, desde, truncado, diag, total: filas.length, instituciones, personas, tickets: filas };
   }
