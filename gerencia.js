@@ -102,13 +102,26 @@ const ALIAS_BASE = ['Ed Molina=Elio Molina', 'Ed Molinas=Elio Molina', 'gerardos
 const alias = () => new Map(`${ALIAS_BASE};${process.env.GERENCIA_ALIAS || ''}`.split(';').map((p) => p.split('=').map((x) => x.trim()))
   .filter((p) => p.length === 2 && p[0] && p[1]).map(([a, r]) => [fichas(a).join(' '), r]));
 
+// Instituciones y centros de costo que existen en Zammad pero no figuran en data.json.
+// Se suman más con GERENCIA_NOMBRES en Render: "i104=GO San Nicolás;cc59=Planta baja"
+const NOMBRES_BASE = 'i104=GO San Nicolás';
+function nombresExtra() {
+  const m = { i: new Map(), cc: new Map() };
+  `${NOMBRES_BASE};${process.env.GERENCIA_NOMBRES || ''}`.split(';').forEach((p) => {
+    const x = p.match(/^\s*(i|cc)\s*([^=]+?)\s*=\s*(.+?)\s*$/i);
+    if (x) m[x[1].toLowerCase()].set(x[2], x[3]);
+  });
+  return m;
+}
+
 // ============================================================ data.json (instituciones, lugares, personas)
 
 /** Convierte data.json en tablas para consultar rápido. Acepta {v,t} y {value,text}. */
 function indexar(d) {
   const par = (x) => [norm(x.v !== undefined ? x.v : x.value), norm(x.t !== undefined ? x.t : x.text)];
-  const inst = new Map((d.instituciones || []).map(par));
-  const lugar = new Map();
+  const extra = nombresExtra();
+  const inst = new Map([...extra.i, ...(d.instituciones || []).map(par)]);
+  const lugar = new Map(extra.cc);
   Object.values(d.lugares_por_institucion || {}).forEach((a) => (a || []).forEach((x) => { const [v, t] = par(x); lugar.set(v, sinCodigo(t)); }));
   const cat = new Map();
   Object.values(d.categorias_por_area || {}).forEach((a) => (a || []).forEach((x) => { const [v, t] = par(x); cat.set(v, t); }));
