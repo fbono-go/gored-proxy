@@ -157,7 +157,7 @@ const isoDia = (t) => new Date(t).toISOString().slice(0, 10);
 
 /** Todas las páginas de una ventana de fechas. Marca `truncado` si choca con el tope de Zammad (~10.000). */
 async function paginar(zammadUrl, headers, a, b) {
-  const tickets = [], usuarios = {}, roles = {};
+  const tickets = [], usuarios = {}, roles = {}, vistos = new Set();
   let truncado = false, paginas = 0;
   for (let pagina = 1; ; pagina++) {
     if (pagina > MAX_PAGINAS) { truncado = true; break; }   // 50 páginas de 200 = el tope de ~10.000
@@ -179,8 +179,11 @@ async function paginar(zammadUrl, headers, a, b) {
     const ids = Array.isArray(data.tickets) ? data.tickets : [];
     Object.assign(usuarios, assets.User || {});
     Object.assign(roles, assets.Role || {});
-    for (const id of ids) if (porId[id]) tickets.push(porId[id]);
+    // si Zammad repite la misma página (paginación que no avanza), no se suma dos veces y se corta
+    let nuevos = 0;
+    for (const id of ids) if (porId[id] && !vistos.has(id)) { vistos.add(id); tickets.push(porId[id]); nuevos++; }
     if (ids.length < POR_PAGINA) break;
+    if (!nuevos) { truncado = true; break; }
   }
   return { tickets, usuarios, roles, truncado, paginas };
 }
@@ -196,7 +199,7 @@ async function buscarVentana(zammadUrl, headers, a, b) {
   if (!r.truncado || dias <= 1) return r;
   const m = isoDia(Date.parse(a) + Math.floor(dias / 2) * DIA);
   const [x, y] = await Promise.all([buscarVentana(zammadUrl, headers, a, m), buscarVentana(zammadUrl, headers, m, b)]);
-  return { tickets: x.tickets.concat(y.tickets), usuarios: Object.assign(x.usuarios, y.usuarios), roles: Object.assign(x.roles, y.roles),
+  return { tickets: [...new Map(x.tickets.concat(y.tickets).map((t) => [t.id, t])).values()], usuarios: Object.assign(x.usuarios, y.usuarios), roles: Object.assign(x.roles, y.roles),
     truncado: x.truncado || y.truncado, paginas: x.paginas + y.paginas };
 }
 
