@@ -104,7 +104,7 @@ const alias = () => new Map(`${ALIAS_BASE};${process.env.GERENCIA_ALIAS || ''}`.
 
 // Instituciones y centros de costo que existen en Zammad pero no figuran en data.json.
 // Se suman más con GERENCIA_NOMBRES en Render: "i104=GO San Nicolás;cc59=Planta baja"
-const NOMBRES_BASE = 'i104=GO San Nicolás';
+const NOMBRES_BASE = 'i104=GO San Nicolás;cc62=URQUIZA 2284';
 function nombresExtra() {
   const m = { i: new Map(), cc: new Map() };
   `${NOMBRES_BASE};${process.env.GERENCIA_NOMBRES || ''}`.split(';').forEach((p) => {
