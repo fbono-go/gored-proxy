@@ -160,17 +160,18 @@ async function paginar(zammadUrl, headers, a, b) {
   const tickets = [], usuarios = {}, roles = {};
   let truncado = false, paginas = 0;
   for (let pagina = 1; ; pagina++) {
-    if (pagina > MAX_PAGINAS) { truncado = true; break; }
-    let r;
+    if (pagina > MAX_PAGINAS) { truncado = true; break; }   // 50 páginas de 200 = el tope de ~10.000
+    let r, intento = 0;
     for (;;) {
       const url = `${zammadUrl}/api/v1/tickets/search?query=${encodeURIComponent(ESTILOS[estilo](a, b))}` +
                   `&page=${pagina}&per_page=${POR_PAGINA}&sort_by=created_at&order_by=desc`;
-      r = await fetch(url, { headers });
-      if (r.ok || pagina > 1 || estilo >= ESTILOS.length - 1) break;
-      estilo++;                                  // esa sintaxis no la aceptó: se prueba la siguiente
+      try { r = await fetch(url, { headers }); } catch (e) { r = { ok: false, status: 'sin respuesta' }; }
+      if (r.ok) break;
+      if (pagina === 1 && intento === 0 && estilo < ESTILOS.length - 1) { estilo++; continue; }   // esa sintaxis no la aceptó: se prueba la siguiente
+      // Un error NO es el tope: el tope de Zammad es de ~10.000 resultados. Los errores (carga, límite de pedidos) se reintentan.
+      if (++intento > 3) throw new Error(`Zammad respondió ${r.status} al pedir ${a} a ${b}, página ${pagina}`);
+      await new Promise((ok) => setTimeout(ok, 800 * intento));
     }
-    // más allá del tope de resultados Zammad responde con error: no es una falla, es el límite
-    if (!r.ok) { if (pagina > 1) { truncado = true; break; } throw new Error('Zammad respondió ' + r.status); }
     const data = await r.json();
     paginas = pagina;
     const assets = data.assets || {};
@@ -329,7 +330,7 @@ function montar(app, opts) {
     // después de "2 meses" no vuelve a bajar lo que ya se tenía
     const hoy = new Date(), meses_ = [];
     for (let k = 0; k < meses; k++) meses_.push(new Date(Date.UTC(hoy.getUTCFullYear(), hoy.getUTCMonth() - k, 1)));
-    const ventanas = await conLimite(meses_, 3, (m) => ventanaMes(m));
+    const ventanas = await conLimite(meses_, 2, (m) => ventanaMes(m));
     const desde = isoDia(meses_[meses_.length - 1]);
     const tickets = [], usuarios = {}, roles = {};
     let truncado = false, paginas = 0;
@@ -348,6 +349,7 @@ function montar(app, opts) {
     const cs = filas.map((f) => f.c);
     const diag = { paginas, recibidos: tickets.length, descartados: tickets.length - filas.length,
       sinClasificar: [...desconocidos].sort((a, b) => b[1] - a[1]).slice(0, 20).map(([nombre, tickets]) => ({ nombre, tickets })),
+      ventanas: ventanas.map((v, i) => ({ mes: isoDia(meses_[i]).slice(0, 7), tickets: v.tickets.length, paginas: v.paginas, truncado: v.truncado })), sintaxis: estilo + 1,
       rolesZammad: [...porRol].map(([nombre, usuarios]) => ({ nombre, usuarios })),
       solicitantesComoInstitucion: [...dudosos].sort((a, b) => b[1] - a[1]).slice(0, 30).map(([nombre, tickets]) => ({ nombre, tickets })),
       masNuevo: cs.length ? Math.max(...cs) : null, masViejo: cs.length ? Math.min(...cs) : null };
