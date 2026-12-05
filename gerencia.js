@@ -167,11 +167,23 @@ async function buscarTickets(zammadUrl, headers, desdeIso) {
   return { tickets, usuarios, roles, truncado, paginas };
 }
 
+// En Zammad el rol va escrito al final del nombre: "Brandon Villalba Oficial", "Rocío Aguilera Referente",
+// "Georgina Paglini Proveedor". Se usa como marca y se quita del nombre que se muestra.
+const MARCA = /\s+(oficial|supervisor|supervisora|referente|proveedor|proveedora)\s*$/i;
 const nombreDe = (u) => {
   if (!u) return '';
   const n = `${norm(u.firstname)} ${norm(u.lastname)}`.trim();
-  return n || norm(u.email) || '';
+  return (n || norm(u.email) || '').replace(MARCA, '');
 };
+/** 'Oficial', 'Supervisor', 'Proveedor' o null, según la palabra al final del nombre en Zammad */
+const marcaDe = (u) => {
+  if (!u) return null;
+  const m = `${norm(u.firstname)} ${norm(u.lastname)}`.trim().match(MARCA);
+  if (!m) return null;
+  const w = m[1].toLowerCase();
+  return w === 'oficial' ? 'Oficial' : w.startsWith('proveedor') ? 'Proveedor' : 'Supervisor';
+};
+const marcaMant = (u) => { const m = marcaDe(u); return m === 'Proveedor' ? null : m; };
 
 /**
  * Una fila corta por ticket:
@@ -193,7 +205,7 @@ function compactar(t, usuarios, ix, personas, desconocidos, zr, dudosos) {
 
   const cli = usuarios[t.customer_id];
   const q = ix.nombreReal(nombreDe(cli) || ('Usuario ' + t.customer_id));
-  const rolQ = zr(cli) || ix.rol.get(Number(t.customer_id)) || ix.rolPorNombre(q) || null;
+  const rolQ = marcaMant(cli) || zr(cli) || ix.rol.get(Number(t.customer_id)) || ix.rolPorNombre(q) || null;
   if (rolQ) personas[q] = rolQ; else dudosos.set(q, (dudosos.get(q) || 0) + 1);
 
   const owner = Number(t.owner_id);
@@ -202,15 +214,16 @@ function compactar(t, usuarios, ix, personas, desconocidos, zr, dudosos) {
 
   // Quien atiende es interno solo si es un oficial o supervisor conocido (o figura en GERENCIA_OFICIALES);
   // cualquier otro es una empresa externa, aunque ya no figure en data.json (por ejemplo un proveedor dado de baja).
-  let interno = sinOwner || !!zr(usuarios[owner]) || ix.rol.has(owner) || (!ix.prov.has(owner) && !!ix.rolPorNombre(o));
-  if (!interno && propios().has(o.toLowerCase())) interno = true;
-  if (!interno && !ix.prov.has(owner)) desconocidos.set(o, (desconocidos.get(o) || 0) + 1);
+  const marcaO = marcaDe(usuarios[owner]);
+  let interno = sinOwner || (marcaO ? marcaO !== 'Proveedor' : false) || (marcaO !== 'Proveedor' && !!zr(usuarios[owner])) || ix.rol.has(owner) || (!ix.prov.has(owner) && !!ix.rolPorNombre(o));
+  if (!interno && marcaO !== 'Proveedor' && propios().has(o.toLowerCase())) interno = true;
+  if (!interno && !ix.prov.has(owner) && marcaO !== 'Proveedor') desconocidos.set(o, (desconocidos.get(o) || 0) + 1);
 
   return {
     n: t.number || String(t.id),
     c, r: ms(t.first_response_at), x: ms(t.close_at), s,
     i: norm(t.facility !== undefined && t.facility !== null && t.facility !== '' ? t.facility : t.organization_id),
-    cc, k, q, qm: rolQ ? 1 : 0, t: interno ? 0 : 1, o,
+    a: norm(t.responsible_area), cc, k, q, qm: rolQ ? 1 : 0, t: interno ? 0 : 1, o,
   };
 }
 
@@ -316,7 +329,7 @@ function montar(app, opts) {
     actualizado: 0, refrescando: null, error: null, paginas: 0, desde: null };
   const POR_LISTA = 100;
   const CAMPOS = ['id', 'number', 'state_id', 'created_at', 'updated_at', 'first_response_at', 'close_at', 'customer_id', 'owner_id',
-    'facility', 'organization_id', 'cost_center', 'code', 'place', 'lugar', 'category'];
+    'facility', 'organization_id', 'responsible_area', 'cost_center', 'code', 'place', 'lugar', 'category'];
   const recortar = (t) => { const o = {}; for (const k of CAMPOS) if (t[k] !== undefined && t[k] !== null) o[k] = t[k]; return o; };
 
   async function pedirJson(url) {
