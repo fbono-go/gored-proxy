@@ -228,6 +228,12 @@ function rolDeZammad(nombresRol) {
   };
 }
 
+/** Corre `tarea` sobre cada elemento, de a `n` a la vez. */
+async function conLimite(lista, n, tarea) {
+  let i = 0;
+  await Promise.all(Array.from({ length: Math.min(n, lista.length) }, async () => { while (i < lista.length) await tarea(lista[i++]); }));
+}
+
 // ============================================================ montaje
 
 function montar(app, opts) {
@@ -277,7 +283,11 @@ function montar(app, opts) {
     const d = new Date(); d.setMonth(d.getMonth() - meses); d.setDate(1);
     const desde = d.toISOString().slice(0, 10);
     const { tickets, usuarios, roles, truncado, paginas } = await buscarTickets(zammadUrl, headers, desde);
-    const nr = await nombresRol(roles);
+    return resumir(ix, tickets, usuarios, await nombresRol(roles), { meses, desde, truncado, paginas });
+  }
+
+  function resumir(ix, tickets, usuarios, nr, meta) {
+    const { meses, desde, truncado, paginas } = meta;
     const personas = {}, desconocidos = new Map(), dudosos = new Map();
     const filas = tickets.map((t) => compactar(t, usuarios, ix, personas, desconocidos, rolDeZammad(nr), dudosos)).filter(Boolean);
     // cuántos usuarios hay por rol de Zammad: sirve para ver si el rol "oficial"/"supervisor" existe con ese nombre
@@ -296,6 +306,112 @@ function montar(app, opts) {
       masNuevo: cs.length ? Math.max(...cs) : null, masViejo: cs.length ? Math.min(...cs) : null };
     return { ok: true, generado: Date.now(), meses, desde, truncado, diag, total: filas.length, instituciones, personas, tickets: filas };
   }
+
+  // ======================================================== historial sin tope
+  // La búsqueda de Zammad (Elasticsearch) no deja pasar de ~10.000 resultados. El listado
+  // /api/v1/tickets lee de la base de datos y no tiene ese tope (va por id, de menor a mayor).
+  // El historial se arma una vez en memoria, de los tickets más nuevos a los más viejos, y después
+  // solo se piden los que cambiaron (búsqueda por updated_at, que siempre trae pocos).
+  const H = { tickets: new Map(), usuarios: new Map(), completo: false, armando: null, hasta: null,
+    actualizado: 0, refrescando: null, error: null, paginas: 0, desde: null };
+  const POR_LISTA = 100;
+  const CAMPOS = ['id', 'number', 'state_id', 'created_at', 'updated_at', 'first_response_at', 'close_at', 'customer_id', 'owner_id',
+    'facility', 'organization_id', 'cost_center', 'code', 'place', 'lugar', 'category'];
+  const recortar = (t) => { const o = {}; for (const k of CAMPOS) if (t[k] !== undefined && t[k] !== null) o[k] = t[k]; return o; };
+
+  async function pedirJson(url) {
+    for (let intento = 1; ; intento++) {
+      let r;
+      try { r = await fetch(url, { headers }); } catch (e) { r = null; }
+      if (r && r.ok) return r.json();
+      if (r && r.status === 404) return null;
+      if (intento >= 4) throw new Error(`Zammad respondió ${r ? r.status : 'sin respuesta'} (${url.replace(zammadUrl, '')})`);
+      await new Promise((ok) => setTimeout(ok, 700 * intento));
+    }
+  }
+  async function pagina(n) {
+    const d = await pedirJson(`${zammadUrl}/api/v1/tickets?page=${n}&per_page=${POR_LISTA}`);
+    return Array.isArray(d) ? d : [];
+  }
+  /** última página con tickets: duplica hasta pasarse y después busca a la mitad (≈ 15 pedidos) */
+  async function ultimaPagina() {
+    let lo = 1, hi = 64;
+    while ((await pagina(hi)).length) { lo = hi; hi *= 2; if (hi > 1e6) throw new Error('No se encontró el final del listado'); }
+    while (hi - lo > 1) { const m = (lo + hi) >> 1; if ((await pagina(m)).length) lo = m; else hi = m; }
+    return lo;
+  }
+  function guardar(t) {
+    if (!ESTADO[t.state_id]) H.tickets.delete(t.id);       // fusionado o eliminado
+    else H.tickets.set(t.id, recortar(t));
+  }
+  async function completarUsuarios() {
+    const faltan = new Set();
+    for (const t of H.tickets.values()) for (const id of [t.customer_id, t.owner_id]) if (id && id !== 1 && !H.usuarios.has(id)) faltan.add(id);
+    await conLimite([...faltan], 6, async (id) => {
+      const u = await pedirJson(`${zammadUrl}/api/v1/users/${id}`).catch(() => null);
+      H.usuarios.set(id, u ? { firstname: u.firstname, lastname: u.lastname, email: u.email, role_ids: u.role_ids } : null);
+    });
+  }
+  async function armar(meses) {
+    const corte = Date.now() - meses * 31 * 864e5;
+    H.desde = new Date(corte).toISOString().slice(0, 10);
+    const ultima = await ultimaPagina();
+    H.actualizado = Date.now() - 60e3;                     // lo que cambie mientras se arma, lo trae el refresco
+    // de la más nueva a la más vieja, de a 4 páginas a la vez, hasta pasar el corte
+    for (let p = ultima; p >= 1; p -= 4) {
+      const lote = [];
+      for (let k = p; k > p - 4 && k >= 1; k--) lote.push(k);
+      const pags = await Promise.all(lote.map(pagina));
+      let viejo = false;
+      pags.forEach((lista) => lista.forEach((t) => { const c = ms(t.created_at); if (c !== null && c >= corte) guardar(t); else viejo = true; }));
+      H.paginas += lote.length;
+      H.hasta = Math.min(...[...H.tickets.values()].map((t) => ms(t.created_at)).filter((x) => x !== null), Date.now());
+      if (H.paginas % 20 === 0 || viejo) await completarUsuarios();
+      if (viejo) break;
+    }
+    await completarUsuarios();
+    H.completo = true;
+  }
+  /** trae lo creado o modificado desde el último refresco (son pocos: no choca con el tope) */
+  async function refrescar() {
+    const desde = new Date(H.actualizado - 120e3).toISOString();
+    const inicio = Date.now();
+    for (let n = 1; n <= 20; n++) {
+      const d = await pedirJson(`${zammadUrl}/api/v1/tickets/search?query=${encodeURIComponent('updated_at:>' + desde)}&page=${n}&per_page=200&sort_by=updated_at&order_by=desc`);
+      const ids = (d && d.tickets) || [], porId = (d && d.assets && d.assets.Ticket) || {};
+      Object.entries((d && d.assets && d.assets.User) || {}).forEach(([id, u]) => H.usuarios.set(Number(id), { firstname: u.firstname, lastname: u.lastname, email: u.email, role_ids: u.role_ids }));
+      ids.forEach((id) => { if (porId[id] && ms(porId[id].created_at) >= Date.parse(H.desde)) guardar(porId[id]); });
+      if (ids.length < 200) break;
+    }
+    await completarUsuarios();
+    H.actualizado = inicio;
+  }
+  function asegurar(meses, forzar) {
+    if (!H.armando) {
+      H.armando = armar(meses).catch((e) => { H.error = e.message; console.error('[gerencia] historial:', e.message); H.armando = null; });
+    }
+    if (H.completo && !H.refrescando && (forzar || Date.now() - H.actualizado > 90e3)) {
+      H.refrescando = refrescar().catch((e) => console.error('[gerencia] refresco:', e.message)).finally(() => { H.refrescando = null; });
+      return H.refrescando;
+    }
+    return null;
+  }
+  // Se empieza a armar apenas arranca el servidor, así el primer gerente que entra ya lo encuentra avanzado.
+  if (opts.precargar !== false) setTimeout(() => asegurar(13), 5e3);
+
+  app.get(`${base}/historial`, guardia, asinc(async (req, res) => {
+    const fresco = req.query.fresco === '1';
+    const espera = asegurar(13, fresco) || (fresco && H.refrescando);
+    if (espera && fresco) await espera;
+    if (H.error && !H.tickets.size) { const e = H.error; H.error = null; throw new Error(e); }
+    const { ix } = await leerData();
+    const usuarios = Object.fromEntries([...H.usuarios].filter(([, u]) => u));
+    const salida = resumir(ix, [...H.tickets.values()], usuarios, await nombresRol({}),
+      { meses: 12, desde: H.desde, truncado: false, paginas: H.paginas });
+    salida.completo = H.completo;
+    salida.cargadoDesde = H.completo ? null : H.hasta;   // mientras se arma: hasta qué fecha ya hay datos
+    res.json(salida);
+  }));
 
   app.get(`${base}/tickets`, guardia, asinc(async (req, res) => {
     const meses = Math.min(24, Math.max(1, parseInt(req.query.meses, 10) || 12));
