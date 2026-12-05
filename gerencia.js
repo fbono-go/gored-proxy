@@ -145,33 +145,15 @@ function indexar(d) {
  * más nuevo al más viejo: si Zammad corta antes de tiempo, lo que se pierde es lo más antiguo. Devuelve también los usuarios que
  * Zammad adjunta a cada página (nombre de quien pidió y de quien atiende).
  */
-// Formas de pedirle a Zammad "creados entre A (incluido) y B (excluido)". Se usa la primera que funcione.
-const ESTILOS = [
-  (a, b) => `created_at:>=${a} AND created_at:<${b}`,
-  (a, b) => `created_at:[${a} TO ${b}}`,
-  (a, b) => `created_at:>${a} AND created_at:<${b}`,
-];
-let estilo = 0;
-const DIA = 864e5;
-const isoDia = (t) => new Date(t).toISOString().slice(0, 10);
-
-/** Todas las páginas de una ventana de fechas. Marca `truncado` si choca con el tope de Zammad (~10.000). */
-async function paginar(zammadUrl, headers, a, b) {
-  const tickets = [], usuarios = {}, roles = {}, vistos = new Set();
+async function buscarTickets(zammadUrl, headers, desdeIso) {
+  const tickets = [], usuarios = {}, roles = {};
   let truncado = false, paginas = 0;
   for (let pagina = 1; ; pagina++) {
-    if (pagina > MAX_PAGINAS) { truncado = true; break; }   // 50 páginas de 200 = el tope de ~10.000
-    let r, intento = 0;
-    for (;;) {
-      const url = `${zammadUrl}/api/v1/tickets/search?query=${encodeURIComponent(ESTILOS[estilo](a, b))}` +
-                  `&page=${pagina}&per_page=${POR_PAGINA}&sort_by=created_at&order_by=desc`;
-      try { r = await fetch(url, { headers }); } catch (e) { r = { ok: false, status: 'sin respuesta' }; }
-      if (r.ok) break;
-      if (pagina === 1 && intento === 0 && estilo < ESTILOS.length - 1) { estilo++; continue; }   // esa sintaxis no la aceptó: se prueba la siguiente
-      // Un error NO es el tope: el tope de Zammad es de ~10.000 resultados. Los errores (carga, límite de pedidos) se reintentan.
-      if (++intento > 3) throw new Error(`Zammad respondió ${r.status} al pedir ${a} a ${b}, página ${pagina}`);
-      await new Promise((ok) => setTimeout(ok, 800 * intento));
-    }
+    if (pagina > MAX_PAGINAS) { truncado = true; break; }
+    const url = `${zammadUrl}/api/v1/tickets/search?query=${encodeURIComponent('created_at:>' + desdeIso)}` +
+                `&page=${pagina}&per_page=${POR_PAGINA}&sort_by=created_at&order_by=desc`;
+    const r = await fetch(url, { headers });
+    if (!r.ok) throw new Error('Zammad respondió ' + r.status);
     const data = await r.json();
     paginas = pagina;
     const assets = data.assets || {};
@@ -179,28 +161,10 @@ async function paginar(zammadUrl, headers, a, b) {
     const ids = Array.isArray(data.tickets) ? data.tickets : [];
     Object.assign(usuarios, assets.User || {});
     Object.assign(roles, assets.Role || {});
-    // si Zammad repite la misma página (paginación que no avanza), no se suma dos veces y se corta
-    let nuevos = 0;
-    for (const id of ids) if (porId[id] && !vistos.has(id)) { vistos.add(id); tickets.push(porId[id]); nuevos++; }
+    for (const id of ids) if (porId[id]) tickets.push(porId[id]);
     if (ids.length < POR_PAGINA) break;
-    if (!nuevos) { truncado = true; break; }
   }
   return { tickets, usuarios, roles, truncado, paginas };
-}
-
-/**
- * Tickets creados entre las fechas `a` (incluida) y `b` (excluida), en formato AAAA-MM-DD.
- * Si la ventana es tan grande que Zammad no deja paginarla entera, se parte a la mitad
- * y se piden las dos mitades: así el tope de resultados nunca recorta nada.
- */
-async function buscarVentana(zammadUrl, headers, a, b) {
-  const r = await paginar(zammadUrl, headers, a, b);
-  const dias = (Date.parse(b) - Date.parse(a)) / DIA;
-  if (!r.truncado || dias <= 1) return r;
-  const m = isoDia(Date.parse(a) + Math.floor(dias / 2) * DIA);
-  const [x, y] = await Promise.all([buscarVentana(zammadUrl, headers, a, m), buscarVentana(zammadUrl, headers, m, b)]);
-  return { tickets: [...new Map(x.tickets.concat(y.tickets).map((t) => [t.id, t])).values()], usuarios: Object.assign(x.usuarios, y.usuarios), roles: Object.assign(x.roles, y.roles),
-    truncado: x.truncado || y.truncado, paginas: x.paginas + y.paginas };
 }
 
 const nombreDe = (u) => {
@@ -264,13 +228,6 @@ function rolDeZammad(nombresRol) {
   };
 }
 
-/** Corre `tarea` sobre cada elemento, de a `n` a la vez, y devuelve los resultados en el mismo orden. */
-async function conLimite(lista, n, tarea) {
-  const salida = new Array(lista.length); let i = 0;
-  await Promise.all(Array.from({ length: Math.min(n, lista.length) }, async () => { while (i < lista.length) { const k = i++; salida[k] = await tarea(lista[k]); } }));
-  return salida;
-}
-
 // ============================================================ montaje
 
 function montar(app, opts) {
@@ -313,31 +270,13 @@ function montar(app, opts) {
     return mapa;
   }
 
-  const cacheMes = new Map();                 // 'AAAA-MM' -> { t, promesa }
-  function ventanaMes(m) {
-    const clave = isoDia(m).slice(0, 7), sig = new Date(Date.UTC(m.getUTCFullYear(), m.getUTCMonth() + 1, 1));
-    const actual = sig > new Date() && m <= new Date();
-    const previo = cacheMes.get(clave);
-    if (previo && Date.now() - previo.t < (actual ? 2 * 60e3 : TTL_TICKETS_MS)) return previo.promesa;
-    const promesa = buscarVentana(zammadUrl, headers, isoDia(m), isoDia(sig));
-    cacheMes.set(clave, { t: Date.now(), promesa });
-    promesa.catch(() => cacheMes.delete(clave));      // un error no se guarda
-    return promesa;
-  }
-
   const cacheTickets = new Map();             // meses -> { t, promesa|valor }
 
   async function construir(meses) {
     const { ix } = await leerData();
-    // una ventana por mes, de la más nueva a la más vieja; cada una se guarda aparte, así pedir "12 meses"
-    // después de "2 meses" no vuelve a bajar lo que ya se tenía
-    const hoy = new Date(), meses_ = [];
-    for (let k = 0; k < meses; k++) meses_.push(new Date(Date.UTC(hoy.getUTCFullYear(), hoy.getUTCMonth() - k, 1)));
-    const ventanas = await conLimite(meses_, 2, (m) => ventanaMes(m));
-    const desde = isoDia(meses_[meses_.length - 1]);
-    const tickets = [], usuarios = {}, roles = {};
-    let truncado = false, paginas = 0;
-    ventanas.forEach((v) => { tickets.push(...v.tickets); Object.assign(usuarios, v.usuarios); Object.assign(roles, v.roles); truncado = truncado || v.truncado; paginas += v.paginas; });
+    const d = new Date(); d.setMonth(d.getMonth() - meses); d.setDate(1);
+    const desde = d.toISOString().slice(0, 10);
+    const { tickets, usuarios, roles, truncado, paginas } = await buscarTickets(zammadUrl, headers, desde);
     const nr = await nombresRol(roles);
     const personas = {}, desconocidos = new Map(), dudosos = new Map();
     const filas = tickets.map((t) => compactar(t, usuarios, ix, personas, desconocidos, rolDeZammad(nr), dudosos)).filter(Boolean);
@@ -352,7 +291,6 @@ function montar(app, opts) {
     const cs = filas.map((f) => f.c);
     const diag = { paginas, recibidos: tickets.length, descartados: tickets.length - filas.length,
       sinClasificar: [...desconocidos].sort((a, b) => b[1] - a[1]).slice(0, 20).map(([nombre, tickets]) => ({ nombre, tickets })),
-      ventanas: ventanas.map((v, i) => ({ mes: isoDia(meses_[i]).slice(0, 7), tickets: v.tickets.length, paginas: v.paginas, truncado: v.truncado })), sintaxis: estilo + 1,
       rolesZammad: [...porRol].map(([nombre, usuarios]) => ({ nombre, usuarios })),
       solicitantesComoInstitucion: [...dudosos].sort((a, b) => b[1] - a[1]).slice(0, 30).map(([nombre, tickets]) => ({ nombre, tickets })),
       masNuevo: cs.length ? Math.max(...cs) : null, masViejo: cs.length ? Math.min(...cs) : null };
@@ -364,7 +302,6 @@ function montar(app, opts) {
     const previo = cacheTickets.get(meses);
     const vigente = previo && Date.now() - previo.t < TTL_TICKETS_MS;
     const forzar = req.query.fresco === '1' && previo && Date.now() - previo.t > MIN_REFRESCO_MS;
-    if (forzar) { cacheMes.clear(); cacheTickets.clear(); }                      // "Actualizar": se vuelve a pedir todo a Zammad
     if (vigente && !forzar) return res.json(await previo.promesa);
 
     const promesa = construir(meses);                  // quien llega mientras tanto espera la misma consulta
@@ -400,4 +337,4 @@ function montar(app, opts) {
   }));
 }
 
-module.exports = { montar, guardia, _interno: { indexar, compactar, sinCodigo, buscarVentana, claveValida } };
+module.exports = { montar, guardia, _interno: { indexar, compactar, sinCodigo, buscarTickets, claveValida } };
