@@ -95,8 +95,12 @@ const fichas = (txt) => norm(txt).normalize('NFD').replace(/[\u0300-\u036f]/g, '
 
 // Apodos o nombres abreviados con que Zammad puede traer a alguien de mantenimiento.
 // Se suman con la variable GERENCIA_ALIAS en Render: "Ed Molina=Elio Molina;Fran Bono=Franco Bono"
-const ALIAS_BASE = 'Ed Molina=Elio Molina';
-const alias = () => new Map(`${ALIAS_BASE};${process.env.GERENCIA_ALIAS || ''}`.split(';').map((p) => p.split('=').map((x) => fichas(x).join(' '))).filter((p) => p.length === 2 && p[0] && p[1]));
+const ALIAS_BASE = ['Ed Molina=Elio Molina', 'Ed Molinas=Elio Molina', 'gerardosacra@gmail.com=Gerardo Sacramone',
+  'gustavosalina2018@gmail.com=Gustavo Salinas', 'gabrielernesto@outlook.es=Gabriel Moreno', 'eliaslg73@gmail.com=Gutierrez Elias',
+  'juanppioli@hotmail.com=Juan Pablo Pioli', 'rodrinob81@gmail.com=Rodrigo Buitron'].join(';');
+/** clave de búsqueda -> nombre real con que se muestra */
+const alias = () => new Map(`${ALIAS_BASE};${process.env.GERENCIA_ALIAS || ''}`.split(';').map((p) => p.split('=').map((x) => x.trim()))
+  .filter((p) => p.length === 2 && p[0] && p[1]).map(([a, r]) => [fichas(a).join(' '), r]));
 
 // ============================================================ data.json (instituciones, lugares, personas)
 
@@ -129,7 +133,9 @@ function indexar(d) {
     }
     return null;
   };
-  return { inst, lugar, cat, nombre, rol, prov, rolPorNombre };
+  /** si el nombre es un alias (o un mail) conocido, devuelve el nombre real */
+  const nombreReal = (n) => alias().get(fichas(n).join(' ')) || n;
+  return { inst, lugar, cat, nombre, rol, prov, rolPorNombre, nombreReal };
 }
 
 // ============================================================ Zammad
@@ -186,13 +192,13 @@ function compactar(t, usuarios, ix, personas, desconocidos, zr, dudosos) {
   const k = ix.cat.get(norm(t.category)) || norm(t.category) || 'Sin categoría';
 
   const cli = usuarios[t.customer_id];
-  const q = nombreDe(cli) || ('Usuario ' + t.customer_id);
+  const q = ix.nombreReal(nombreDe(cli) || ('Usuario ' + t.customer_id));
   const rolQ = zr(cli) || ix.rol.get(Number(t.customer_id)) || ix.rolPorNombre(q) || null;
   if (rolQ) personas[q] = rolQ; else dudosos.set(q, (dudosos.get(q) || 0) + 1);
 
   const owner = Number(t.owner_id);
   const sinOwner = !owner || owner === 1;     // en Zammad el usuario 1 es "sin asignar"
-  const o = sinOwner ? SIN_ASIGNAR : (ix.nombre.get(owner) || nombreDe(usuarios[owner]) || ('Agente ' + owner));
+  const o = sinOwner ? SIN_ASIGNAR : (ix.nombre.get(owner) || ix.nombreReal(nombreDe(usuarios[owner]) || ('Agente ' + owner)));
 
   // Quien atiende es interno solo si es un oficial o supervisor conocido (o figura en GERENCIA_OFICIALES);
   // cualquier otro es una empresa externa, aunque ya no figure en data.json (por ejemplo un proveedor dado de baja).
