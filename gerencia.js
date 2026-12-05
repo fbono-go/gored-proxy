@@ -338,6 +338,7 @@ function montar(app, opts) {
   // /api/v1/tickets lee de la base de datos y no tiene ese tope (va por id, de menor a mayor).
   // El historial se arma una vez en memoria, de los tickets más nuevos a los más viejos, y después
   // solo se piden los que cambiaron (búsqueda por updated_at, que siempre trae pocos).
+  let ocupado = 0;                              // pedidos rápidos en curso (el historial les deja paso)
   const H = { tickets: new Map(), usuarios: new Map(), completo: false, armando: null, hasta: null,
     actualizado: 0, refrescando: null, error: null, paginas: 0, desde: null };
   const POR_LISTA = 100;
@@ -373,7 +374,7 @@ function montar(app, opts) {
   async function completarUsuarios() {
     const faltan = new Set();
     for (const t of H.tickets.values()) for (const id of [t.customer_id, t.owner_id]) if (id && id !== 1 && !H.usuarios.has(id)) faltan.add(id);
-    await conLimite([...faltan], 6, async (id) => {
+    await conLimite([...faltan], 3, async (id) => {
       const u = await pedirJson(`${zammadUrl}/api/v1/users/${id}`).catch(() => null);
       H.usuarios.set(id, u ? { firstname: u.firstname, lastname: u.lastname, email: u.email, role_ids: u.role_ids } : null);
     });
@@ -384,9 +385,10 @@ function montar(app, opts) {
     const ultima = await ultimaPagina();
     H.actualizado = Date.now() - 60e3;                     // lo que cambie mientras se arma, lo trae el refresco
     // de la más nueva a la más vieja, de a 4 páginas a la vez, hasta pasar el corte
-    for (let p = ultima; p >= 1; p -= 4) {
+    for (let p = ultima; p >= 1; p -= 3) {
       const lote = [];
-      for (let k = p; k > p - 4 && k >= 1; k--) lote.push(k);
+      for (let k = p; k > p - 3 && k >= 1; k--) lote.push(k);
+      if (ocupado) await new Promise((ok) => setTimeout(ok, 400));   // cede paso a un pedido de 30 días en curso
       const pags = await Promise.all(lote.map(pagina));
       let viejo = false;
       pags.forEach((lista) => lista.forEach((t) => { const c = ms(t.created_at); if (c !== null && c >= corte) guardar(t); else viejo = true; }));
@@ -423,7 +425,7 @@ function montar(app, opts) {
     return null;
   }
   // Se empieza a armar apenas arranca el servidor, así el primer gerente que entra ya lo encuentra avanzado.
-  if (opts.precargar !== false) setTimeout(() => asegurar(13), 5e3);
+  if (opts.precargar !== false) setTimeout(() => asegurar(13), 20e3);   // después del arranque, sin competir con el primer ingreso
 
   app.get(`${base}/historial`, guardia, asinc(async (req, res) => {
     const fresco = req.query.fresco === '1';
@@ -446,7 +448,9 @@ function montar(app, opts) {
     const forzar = req.query.fresco === '1' && previo && Date.now() - previo.t > MIN_REFRESCO_MS;
     if (vigente && !forzar) return res.json(await previo.promesa);
 
-    const promesa = construir(meses);                  // quien llega mientras tanto espera la misma consulta
+    ocupado++;
+    const promesa = construir(meses);
+    promesa.finally(() => { ocupado--; }).catch(() => {});                  // quien llega mientras tanto espera la misma consulta
     cacheTickets.set(meses, { t: Date.now(), promesa });
     try {
       res.json(await promesa);
