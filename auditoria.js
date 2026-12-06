@@ -815,7 +815,18 @@ function crear(c) {
     }));
   }
 
-  return { montarRutas, alRegistrar, _interno: { comparar, grupos, calificarTodo, candidata, config, lunesDe, auditables } };
+  /** Calificación de todos los proveedores con el criterio vigente: la misma que ve el panel de control. */
+  async function calificacionGeneral() {
+    const d = await c.datos(false);
+    if (!habilitada(d)) return { habilitada: false };
+    const cfg = config(d);
+    const criterio = {};
+    for (const k of CALIFICACION) criterio[k] = cfg[k];
+    const r = await calificarTodo(d, cfg);
+    return { habilitada: true, criterio, proveedores: r.proveedores, avisos: r.avisos };
+  }
+
+  return { montarRutas, alRegistrar, calificacionGeneral, _interno: { comparar, grupos, calificarTodo, candidata, config, lunesDe, auditables } };
 }
 
 module.exports = { crear };

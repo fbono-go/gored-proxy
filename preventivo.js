@@ -2478,6 +2478,11 @@ function montarPreventivo(app, opciones) {
     res.json({ ok: true, tipos });
   }));
 
+  // --- panel gerencial: calificación de proveedores (la misma cuenta del panel de control) ---
+  app.get(`${base}/gerencia/calificacion`, require('./gerencia').guardia, asinc(async (req, res) => {
+    res.json(Object.assign({ ok: true, generado: Date.now() }, await auditoria.calificacionGeneral()));
+  }));
+
   // --- panel gerencial: todos los equipos, una fila corta por equipo ------
   // Solo lectura. Usa la guardia del panel (GERENCIA_CLAVE o ADMIN_CLAVE), no la del preventivo.
   app.get(`${base}/gerencia`, require('./gerencia').guardia, asinc(async (req, res) => {
