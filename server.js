@@ -675,7 +675,10 @@ app.get('/api/cerrado/:id', async (req, res) => {
       place:        extraerCampo(orig.body, 'Lugar'),
       floor:        extraerCampo(orig.body, 'Piso'),
       place_detail: extraerCampo(orig.body, 'Descripci[oó]n del lugar'),
+      // Solo notas internas de personas (cierre, derivación). Afuera los mails
+      // automáticos del sistema (prioridad, cambio de estado, avisos al solicitante).
       notas: arts.slice(1)
+        .filter(a => a.internal && a.sender !== 'System' && !/soporte@help\.gored/i.test(a.from || ''))
         .map(a => ({ fecha: a.created_at, autor: a.from || '', texto: textoPlano(a.body) }))
         .filter(n => n.texto),
       fotos
