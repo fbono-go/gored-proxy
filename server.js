@@ -678,7 +678,8 @@ app.get('/api/cerrado/:id', async (req, res) => {
       // Solo notas internas de personas (cierre, derivación). Afuera los mails
       // automáticos del sistema (prioridad, cambio de estado, avisos al solicitante).
       notas: arts.slice(1)
-        .filter(a => a.internal && a.sender !== 'System' && !/soporte@help\.gored/i.test(a.from || ''))
+        .filter(a => a.sender !== 'System' && !/soporte@help\.gored/i.test(a.from || '') &&
+                     !/^\s*(<[^>]+>\s*)*El estado de su ticket/i.test(a.body || ''))
         .map(a => ({ fecha: a.created_at, autor: a.from || '', texto: textoPlano(a.body) }))
         .filter(n => n.texto),
       fotos
