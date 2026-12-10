@@ -594,6 +594,95 @@ app.get('/api/mis-creados', async (req, res) => {
   } catch (e) { console.error('mis-creados:', e); res.status(500).json({ error: e.message }); }
 });
 
+// ── /api/cerrados?sector_id=2&dias=30  |  /api/cerrados?owner_id=67&dias=30 ──
+// Historial de tickets CERRADOS (state_id 4) en los últimos N días, por cierre.
+// sector_id → todo el sector (app del referente); owner_id → los de esa persona
+// (oficial, proveedor, coordinador). Lista liviana A PROPÓSITO: sin descripciones,
+// porque un sector puede tener cientos de cerrados por mes y bajar el artículo de
+// cada uno haría la consulta lentísima. El detalle se pide al abrir uno
+// (/api/cerrado/:id). searchAll pagina, así que no hay tope de 200.
+app.get('/api/cerrados', async (req, res) => {
+  try {
+    const sectorId = parseInt(req.query.sector_id) || 0;
+    const ownerId  = parseInt(req.query.owner_id)  || 0;
+    if (!sectorId && !ownerId) return res.status(400).json({ error: 'Falta sector_id u owner_id' });
+    const dias  = Math.min(Math.max(parseInt(req.query.dias) || 30, 1), 365);
+    const desde = new Date(Date.now() - dias * 86400000).toISOString().slice(0, 10);
+    const base  = ownerId ? `owner_id:${ownerId}` : sectorQuery(sectorId);
+
+    const { tickets, users } = await searchAll(`${base} AND state_id:4 AND close_at:>=${desde}`);
+    const lista = tickets.map(t => {
+      const c = users[t.customer_id] || {};
+      return {
+        id: t.id,
+        number: t.number,
+        title: t.title || '',
+        owner_id: t.owner_id,
+        owner_name: OWNERS[t.owner_id] || ('Agente ' + t.owner_id),
+        priority_id: t.priority_id,
+        created_at: t.created_at,
+        close_at: t.close_at,
+        facility: t.facility,
+        category: t.category,
+        subcategory: t.subcategory,
+        customer_name: ((c.firstname || '') + ' ' + (c.lastname || '')).trim() || c.email || ''
+      };
+    }).sort((a, b) => new Date(b.close_at) - new Date(a.close_at));
+
+    res.json({ tickets: lista, total: lista.length, dias });
+  } catch (e) { console.error('cerrados:', e); res.status(500).json({ error: e.message }); }
+});
+
+// Texto plano de un artículo (notas de cierre / derivación). Sin la lógica de
+// "Descripción del evento" de extraerDescripcion: acá interesa el texto entero.
+function textoPlano(body) {
+  if (!body) return '';
+  return String(body)
+    .replace(/<br\s*\/?>/gi, '\n').replace(/<\/(p|div|li)>/gi, '\n')
+    .replace(/<[^>]+>/g, '')
+    .replace(/&nbsp;/g, ' ').replace(/&lt;/g, '<').replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&')
+    .split('\n').map(l => l.trim()).filter(Boolean).join('\n');
+}
+
+// ── /api/cerrado/:id ── detalle de UN ticket cerrado: descripción original,
+// lugar, notas posteriores (cierre, derivaciones) y fotos de todos los artículos.
+// Solo responde por tickets cerrados: no abre la puerta a leer cualquier ticket.
+app.get('/api/cerrado/:id', async (req, res) => {
+  try {
+    const id = parseInt(req.params.id);
+    if (!id) return res.status(400).json({ error: 'ID inválido' });
+    const [rt, ra] = await Promise.all([
+      fetch(`${ZAMMAD_URL}/api/v1/tickets/${id}`, { headers: HEADERS }),
+      fetch(`${ZAMMAD_URL}/api/v1/ticket_articles/by_ticket/${id}`, { headers: HEADERS })
+    ]);
+    if (!rt.ok || !ra.ok) return res.status(502).json({ error: 'Zammad respondió ' + (rt.ok ? ra.status : rt.status) });
+    const ticket = await rt.json();
+    if (ticket.state_id !== 4) return res.status(403).json({ error: 'El ticket no está cerrado' });
+
+    const arts = (await ra.json()).sort((a, b) => a.id - b.id);
+    const orig = arts[0] || {};
+    const fotos = [];
+    arts.forEach(a => (a.attachments || []).forEach(at => {
+      const ct = (at.preferences && (at.preferences['Content-Type'] || at.preferences['Mime-Type'])) || '';
+      const esImg = /^image\//i.test(ct) || /\.(jpe?g|png|webp|gif|heic)$/i.test(at.filename || '');
+      const size = parseInt(at.size || 0, 10);
+      if (esImg && (!size || size > 4000)) fotos.push(`/api/adjunto/${id}/${a.id}/${at.id}`); // >4KB: descarta logos/firmas
+    }));
+
+    res.json({
+      descripcion:  extraerDescripcion(orig.body),
+      place:        extraerCampo(orig.body, 'Lugar'),
+      floor:        extraerCampo(orig.body, 'Piso'),
+      place_detail: extraerCampo(orig.body, 'Descripci[oó]n del lugar'),
+      notas: arts.slice(1)
+        .map(a => ({ fecha: a.created_at, autor: a.from || '', texto: textoPlano(a.body) }))
+        .filter(n => n.texto),
+      fotos
+    });
+  } catch (e) { console.error('cerrado:', e); res.status(500).json({ error: e.message }); }
+});
+
 // ── /api/reporte?sector_id=2&oficiales=67,66,68&days=30 ──
 app.get('/api/reporte', async (req, res) => {
   try {
