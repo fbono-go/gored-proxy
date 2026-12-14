@@ -3105,15 +3105,17 @@ function montarPreventivo(app, opciones) {
     const orden = [...zonas.values()].sort((a, b) =>
       (b.rojo - a.rojo) || (b.amarillo - a.amarillo) || (b.gris - a.gris) || (b.total - a.total));
 
+    const porVenc = (a, b) => (a.dias_restantes ?? -9999) - (b.dias_restantes ?? -9999);
     res.json({
       ok: true,
       totales,
       total: lista.length,
       horizonte_dias: HORIZONTE_LISTA,
       zonas: orden,
-      atencion: lista
-        .filter(enLista)
-        .sort((a, b) => (a.dias_restantes ?? -9999) - (b.dias_restantes ?? -9999)),
+      atencion: lista.filter(enLista).sort(porVenc),
+      // `al_dia=1`: también el detalle de los que vencen más allá del horizonte.
+      // Se pide aparte (al tocar «Al día») para no engordar la carga de inicio.
+      ...(req.query.al_dia === '1' ? { al_dia: lista.filter((e) => !enLista(e)).sort(porVenc) } : {}),
     });
   }));
 
