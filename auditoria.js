@@ -354,6 +354,7 @@ function crear(c) {
         equipo_id: norm(e.equipo_id).toUpperCase(),
         periodicidad: c.periodicidadDe ? c.periodicidadDe(d, e) : (num(e.periodicidad_dias) || 90),
         proximo_venc: est ? norm(est.proximo_venc) : '',
+        ultimo: est ? norm(est.ultimo_preventivo) : '',
       });
     }
     for (const t of d.catalogo_tipos) {

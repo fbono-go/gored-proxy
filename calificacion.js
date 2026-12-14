@@ -54,6 +54,8 @@ function vencidos(equipos, fechas, hoy, ventanaDias, graciaDias) {
 
   for (const e of equipos) {
     const hechas = [...new Set((fechas.get(e.equipo_id) || []).map(dia))].filter(Boolean).sort();
+    // gris: cargado y todavía sin su primer preventivo. No le toca ninguno, no cuenta.
+    if (!hechas.length && !e.ultimo) continue;
 
     for (let i = 1; i < hechas.length; i++) {
       const vence = sumar(hechas[i - 1], e.periodicidad);
@@ -62,7 +64,7 @@ function vencidos(equipos, fechas, hoy, ventanaDias, graciaDias) {
       if (diasEntre(vence, hechas[i]) > graciaDias) tarde++;
     }
 
-    // el que está en curso: vence el próximo (o, sin historial, el primero cargado)
+    // el que está en curso: vence el próximo
     const vence = dia(e.proximo_venc) || (hechas.length ? sumar(hechas[hechas.length - 1], e.periodicidad) : '');
     if (vence && vence <= hoy) {
       total++;
