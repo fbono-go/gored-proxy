@@ -623,18 +623,36 @@ function nivelDeCampo(c) {
  * conoce de antemano y cambiaría el histórico cada vez que aparece un equipo
  * más grande. En su lugar el campo se repite y la respuesta se guarda como
  * lista bajo el mismo campo_id.
+ *
+ * `repetir_por` puede ser una columna del equipo (cant_compresores) o la
+ * respuesta a una pregunta del alta («dato_fases», «dato_cant_capacitores»),
+ * leída igual que las referencias. La app (preventivo-ui.js → expandir) repite
+ * con la misma regla: si difieren, el servidor no encuentra las respuestas.
  */
+const REPETICIONES_MAX = 12;
+
+/** Rótulos con nombre propio para una repetición; el resto se numera 1, 2, 3… */
+const SUFIJOS_REPETICION = {
+  dato_fases: ['fase R', 'fase S', 'fase T'],
+};
+
+function cuantasRepeticiones(equipo, columna) {
+  const n = Math.round(num(refPorIndice(equipo, columna, 0)) || 1);
+  return Math.min(REPETICIONES_MAX, Math.max(1, n));
+}
+
 function expandirPara(checklist, equipo) {
   const salida = [];
   for (const c of checklist) {
     if (!c.repetir_por) { salida.push(c); continue; }
 
-    const n = Math.max(1, Math.round(num(equipo && equipo[c.repetir_por]) || 1));
+    const n = cuantasRepeticiones(equipo, c.repetir_por);
     if (n === 1) { salida.push(Object.assign({}, c, { indice: 0, repeticiones: 1 })); continue; }
 
+    const sufijos = SUFIJOS_REPETICION[c.repetir_por];
     for (let i = 0; i < n; i++) {
       salida.push(Object.assign({}, c, {
-        etiqueta: `${c.etiqueta} ${i + 1}`,
+        etiqueta: `${c.etiqueta} ${(sufijos && sufijos[i]) || i + 1}`,
         indice: i,
         repeticiones: n,
       }));
@@ -2336,8 +2354,8 @@ function montarAdmin(app, base, asinc) {
         ayuda: 'Se carga una sola vez. Después solo se mide el consumo real y la app compara.' });
     }
     if (usaRef('ref_capacitor_uf')) {
-      pedidas.push({ id: 'ref_capacitor_uf', etiqueta: 'Capacidad nominal del capacitor', tipo_campo: 'numero', unidad: 'µF', requerido: 'SI',
-        ayuda: 'Está impresa en el propio capacitor. Se carga una sola vez.' });
+      pedidas.push({ id: 'ref_capacitor_uf', etiqueta: 'Capacidad nominal del capacitor', tipo_campo: 'texto', unidad: 'µF', requerido: 'SI',
+        ayuda: 'Está impresa en el propio capacitor. Con varios, una por capacitor: 35;5' });
     }
     const existentes = new Set(d.tipos_campos.filter((c) => norm(c.tipo_id) === tipoId).map((c) => norm(c.campo_id)));
     const propias = d.tipos_campos.filter((c) => norm(c.tipo_id) === tipoId && esSi(c.activo) && esAlta(c));
