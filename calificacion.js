@@ -58,14 +58,14 @@ function vencidos(equipos, fechas, hoy, ventanaDias, graciaDias) {
     if (!hechas.length && !e.ultimo) continue;
 
     for (let i = 1; i < hechas.length; i++) {
-      const vence = sumar(hechas[i - 1], e.periodicidad);
+      const vence = diaHabil(sumar(hechas[i - 1], e.periodicidad));
       if (!vence || hechas[i] < desde || vence > hoy) continue;
       total++;
       if (diasEntre(vence, hechas[i]) > graciaDias) tarde++;
     }
 
     // el que está en curso: vence el próximo
-    const vence = dia(e.proximo_venc) || (hechas.length ? sumar(hechas[hechas.length - 1], e.periodicidad) : '');
+    const vence = dia(e.proximo_venc) || (hechas.length ? diaHabil(sumar(hechas[hechas.length - 1], e.periodicidad)) : '');
     if (vence && vence <= hoy) {
       total++;
       if (diasEntre(vence, hoy) > graciaDias) { tarde++; vencidosHoy++; }
@@ -146,4 +146,12 @@ function combinar(partes, cfg) {
   return { nota, nivel: nota >= cfg.nivel_verde ? 'verde' : nota >= cfg.nivel_amarillo ? 'amarillo' : 'rojo' };
 }
 
-module.exports = { clave, mismoProveedor, vencidos, tickets, porcentaje, notaAuditorias, combinar, sumar, diasEntre };
+/** Un vencimiento que cae sábado o domingo pasa al martes siguiente. */
+function diaHabil(iso) {
+  if (!iso) return iso;
+  const d = new Date(String(iso).slice(0, 10) + 'T12:00:00Z');
+  const mas = { 6: 3, 0: 2 }[d.getUTCDay()];
+  return mas ? sumar(iso, mas) : iso;
+}
+
+module.exports = { diaHabil, clave, mismoProveedor, vencidos, tickets, porcentaje, notaAuditorias, combinar, sumar, diasEntre };

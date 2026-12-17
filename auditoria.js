@@ -353,7 +353,7 @@ function crear(c) {
       g._eq.push({
         equipo_id: norm(e.equipo_id).toUpperCase(),
         periodicidad: c.periodicidadDe ? c.periodicidadDe(d, e) : (num(e.periodicidad_dias) || 90),
-        proximo_venc: est ? norm(est.proximo_venc) : '',
+        proximo_venc: c.equipoConEstado(d, e, d.porEstado).proximo_venc || '',
         ultimo: est ? norm(est.ultimo_preventivo) : '',
       });
     }

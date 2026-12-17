@@ -18,6 +18,8 @@
 
 'use strict';
 
+const { diaHabil } = require('./calificacion');
+
 const SHEETS_URL = process.env.PREV_SHEETS_URL || '';
 const TOKEN = process.env.PREV_TOKEN || '';
 
@@ -431,15 +433,6 @@ function diasEntre(desdeIso, hastaIso) {
   return Math.round((b - a) / 86400000);
 }
 
-/**
- * Hash estable: mismo texto, mismo número. Se usa para repartir vencimientos.
- *
- * FNV-1a a secas NO sirve acá: con entradas que difieren solo en el último
- * carácter ('17|4' vs '17|5') los bits altos quedan casi iguales, y como el
- * reparto usa justamente los bits altos, pisos consecutivos caían en fechas
- * consecutivas. El finalizador de avalancha (murmur3) mezcla los bits y
- * arregla la distribución.
- */
 /** Identificador único para cada correctivo detectado. */
 function uuidV4() {
   if (typeof crypto !== 'undefined' && crypto.randomUUID) return crypto.randomUUID();
@@ -447,21 +440,6 @@ function uuidV4() {
     const r = Math.random() * 16 | 0;
     return (c === 'x' ? r : (r & 0x3 | 0x8)).toString(16);
   });
-}
-
-function hash32(txt) {
-  let h = 2166136261;
-  const s = String(txt);
-  for (let i = 0; i < s.length; i++) {
-    h ^= s.charCodeAt(i);
-    h = Math.imul(h, 16777619);
-  }
-  h ^= h >>> 16;
-  h = Math.imul(h, 2246822507);
-  h ^= h >>> 13;
-  h = Math.imul(h, 3266489909);
-  h ^= h >>> 16;
-  return (h >>> 0);
 }
 
 // ============================================================ checklists
@@ -1137,17 +1115,9 @@ function detallePreventivo(checklist, respuestas, equipo) {
 
 // ============================================================ vencimientos
 
-/**
- * Primera fecha de vencimiento: NO se calcula, se reparte.
- * Si no, todo lo que se releva en una misma semana vence junto para siempre.
- * El reparto se hace por lugar+piso, así los equipos vecinos caen juntos
- * y el escalonamiento crea agrupación geográfica en vez de romperla.
- */
-function primerVencimiento(equipo, periodicidad, desdeIso) {
-  const semilla = `${equipo.lugar_id}|${equipo.piso_id}`;
-  const frac = hash32(semilla) / 4294967295;          // 0..1 estable
-  const dias = Math.round(periodicidad * (0.22 + 0.72 * frac));   // ~22%..94%
-  return sumarDias(desdeIso || HOY(), Math.max(1, dias));
+/** Fecha de vencimiento: `dias` corridos desde `desdeIso`, nunca en fin de semana. */
+function vencimientoDe(desdeIso, dias) {
+  return diaHabil(sumarDias(desdeIso, dias));
 }
 
 function periodicidadDe(d, equipo) {
@@ -1340,7 +1310,7 @@ function vencimientoPorHoras(p, fila, eq, est, hoy) {
   const ritmo = ritmoDe(eq, est);
   if (base === null || ahora === null || !ritmo) return null;
   const restan = p.cada_horas - (ahora - base);
-  return restan <= 0 ? hoy : sumarDias(hoy, Math.ceil(restan / ritmo));
+  return restan <= 0 ? hoy : vencimientoDe(hoy, Math.ceil(restan / ritmo));
 }
 
 function estadosNiveles(d, eq, est, forzados, plan) {
@@ -1353,20 +1323,21 @@ function estadosNiveles(d, eq, est, forzados, plan) {
     let ultimo, proximo, porUso = false;
     if (!real) {
       ultimo = norm(est.ultimo_preventivo);
-      proximo = norm(est.proximo_venc);
+      // se calcula al leer: las fechas viejas de la planilla se corrigen solas
+      proximo = vencimientoDe(ultimo || eq.alta_fecha, p.cada_dias) || norm(est.proximo_venc);
     } else {
       const fila = (forzados && forzados.get(p.nivel)) ||
         (d.porNivel && d.porNivel.get(claveNivel(eq.equipo_id, p.nivel)));
       // el primer nivel de un equipo anterior al plan arranca de su historia (estado)
       ultimo = fila ? norm(fila.ultimo_fecha).slice(0, 10) : (primero ? norm(est.ultimo_preventivo) : '');
       if (ultimo) {
-        proximo = sumarDias(ultimo, p.cada_dias);
+        proximo = vencimientoDe(ultimo, p.cada_dias);
         const porHoras = vencimientoPorHoras(p, fila, eq, est, hoy);
         if (porHoras && porHoras < proximo) { proximo = porHoras; porUso = true; }
       } else {
-        proximo = (fila && norm(fila.base_venc).slice(0, 10)) ||
-          (primero ? norm(est.proximo_venc) : '') ||
-          primerVencimiento(eq, p.cada_dias, p.desde || norm(eq.alta_fecha).slice(0, 10) || hoy);
+        const alta = norm(eq.alta_fecha).slice(0, 10);
+        // el primer nivel cuenta desde el alta; uno mayor, desde que existe el plan
+        proximo = vencimientoDe((primero ? alta || p.desde : p.desde || alta) || hoy, p.cada_dias);
       }
     }
     return {
@@ -2685,8 +2656,8 @@ function montarPreventivo(app, opciones) {
     // exactamente lo mismo que antes, exista o no la columna
     if (camposEnJson.length) equipo.datos_json = datosJson;
 
-    // el alta reparte el primer vencimiento; el preventivo que venga después lo pisa
-    const primeraFecha = primerVencimiento(equipo, periodicidad, HOY());
+    // el primer preventivo vence a un período del alta
+    const primeraFecha = vencimientoDe(HOY(), periodicidad);
     const estado = {
       equipo_id: id,
       equipo_referencia: referencia(equipo),
@@ -2701,11 +2672,11 @@ function montarPreventivo(app, opciones) {
       actualizado: ahoraLocal(),
     };
 
-    // cada nivel arranca con su primer vencimiento repartido (el primero, el mismo del estado)
+    // cada nivel arranca a un período del alta (el primero, el mismo del estado)
     let estadosNivelesAlta;
     if (conNiveles) {
       estadosNivelesAlta = planAlta.map((n, i) => {
-        const base = i === 0 ? primeraFecha : primerVencimiento(equipo, n.cada_dias, HOY());
+        const base = i === 0 ? primeraFecha : vencimientoDe(HOY(), n.cada_dias);
         return {
           clave: claveNivel(id, n.nivel), equipo_id: id, nivel: n.nivel,
           ultimo_fecha: '', ultimo_usuario: '', base_venc: base, proximo_venc: base,
@@ -2778,7 +2749,7 @@ function montarPreventivo(app, opciones) {
       const est = d.porEstado.get(id);
       const ultimo = est ? norm(est.ultimo_preventivo) : '';
       if (ultimo) {
-        const nuevoVenc = sumarDias(ultimo, num(p.periodicidad_dias));
+        const nuevoVenc = vencimientoDe(ultimo, num(p.periodicidad_dias));
         estado = Object.assign({}, est, {
           proximo_venc: nuevoVenc,
           semaforo: semaforoDe(nuevoVenc, ultimo),
@@ -2897,7 +2868,7 @@ function montarPreventivo(app, opciones) {
     const fecha = norm(p.fecha) || ahoraLocal();
     const fechaDia = fecha.slice(0, 10);
     const periodicidad = real ? plan.find((x) => x.nivel === nivel).cada_dias : periodicidadDe(d, eq);
-    const proximo = sumarDias(fechaDia, periodicidad);
+    const proximo = vencimientoDe(fechaDia, periodicidad);
 
     // El técnico puede decidir NO enviarlo: lo resolvió en el momento, ya está
     // reportado, o sabe que ese desvío no amerita una intervención. La app
@@ -2977,7 +2948,7 @@ function montarPreventivo(app, opciones) {
           base_venc: previa ? norm(previa.base_venc).slice(0, 10) : '',
           // lectura del horómetro al cumplir el nivel: desde ahí se cuentan sus horas
           horas_en_ultimo: lectura !== null ? lectura : '',
-          proximo_venc: sumarDias(fechaDia, plan.find((x) => x.nivel === n).cada_dias),
+          proximo_venc: vencimientoDe(fechaDia, plan.find((x) => x.nivel === n).cada_dias),
           actualizado: ahoraLocal(),
         };
         filasNiveles.push(fila);
@@ -4164,8 +4135,8 @@ module.exports = {
   montarPreventivo,
   // exportados para poder probarlos sin levantar el servidor
   _interno: {
-    ahoraLocal, parsearRegla, evaluarFormula, evaluarDisparos, checklistDe, primerVencimiento,
-    semaforoDe, sePuedeAdelantar, completarCalculados, hash32,
+    ahoraLocal, parsearRegla, evaluarFormula, evaluarDisparos, checklistDe, vencimientoDe,
+    semaforoDe, sePuedeAdelantar, completarCalculados,
     expandirPara, valorDe, terminalesBajo, raizDe, filtrarPorResponsable,
     reglaATexto, reglaParaEditor, slug, tiposQueUsan, cadenaDe, vistaCatalogo,
     empresaDe, claveEmpresa, ajenoParaProveedor, valoresDeEmpresa,
