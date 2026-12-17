@@ -42,7 +42,28 @@ const cache = {
   leido: 0,
   cargando: null,       // promesa en vuelo, para no leer la planilla N veces a la vez
   pendientes: null,     // escrituras hechas mientras se relee (se re-aplican al terminar)
+  // Doble control de altas: qué equipos trajo la ÚLTIMA lectura real de la
+  // planilla (antes de re-aplicar nada en memoria) y cuándo empezó esa lectura.
+  crudo: { ids: null, inicio: 0 },
+  escritos: new Map(),  // equipo_id -> cuándo se escribió el alta
 };
+// Entre dos relecturas pedidas por la verificación: la lectura completa tarda
+// ~20 s y gasta cuota de Apps Script; con esto un alta se confirma en 1-2 min.
+const ESPERA_VERIFICAR_MS = 60 * 1000;
+
+/**
+ * ¿El alta está de verdad en la planilla?
+ *   ok        → la última lectura real la trajo
+ *   pendiente → se escribió después de que empezó esa lectura: falta releer
+ *   falta     → una lectura que empezó después de escribirla NO la trae
+ */
+function estadoVerificacion(id) {
+  const c = cache.crudo;
+  if (c.ids && c.ids.has(id)) { cache.escritos.delete(id); return 'ok'; }
+  const t = cache.escritos.get(id);
+  if (!c.ids || (t && t >= c.inicio)) return 'pendiente';
+  return 'falta';
+}
 // La lectura completa de la planilla tarda ~20 s. Se hace por detrás: mientras
 // tanto se responde con lo que hay en memoria. Si falla, se reintenta en 1 min.
 const TIMEOUT_LEER_MS = 60000;
@@ -168,7 +189,10 @@ function releer() {
   cache.pendientes = [];
   cache.cargando = (async () => {
     try {
+      const inicio = Date.now();
       const r = await llamarSheets({ accion: 'leer' }, TIMEOUT_LEER_MS);
+      // lo que está escrito en la planilla, sin lo que se re-aplica en memoria
+      cache.crudo = { ids: new Set((r.equipos || []).map((e) => norm(e.equipo_id).toUpperCase())), inicio };
       const nuevo = indexar({
         equipos: r.equipos || [],
         estado: r.estado || [],
@@ -2572,7 +2596,10 @@ function montarPreventivo(app, opciones) {
     if (!id) return res.status(400).json({ ok: false, error: 'Falta equipo_id' });
 
     const d = await datos(false);
-    if (d.porEquipo.has(id)) {
+    // Un reintento del doble control: está en memoria pero la planilla no lo
+    // tiene. Solo entonces se vuelve a escribir; si no, es un duplicado.
+    const reescribir = p.reintento && d.porEquipo.has(id) && estadoVerificacion(id) === 'falta';
+    if (d.porEquipo.has(id) && !reescribir) {
       return res.status(409).json({ ok: false, error: 'El equipo ya existe', equipo_id: id });
     }
 
@@ -2690,6 +2717,8 @@ function montarPreventivo(app, opciones) {
 
     await llamarSheets({ accion: 'alta_equipo', equipo, estado, estados_niveles: estadosNivelesAlta });
     aplicarLocal(d, { equipo, estado, estados_niveles: estadosNivelesAlta });
+    cache.escritos.set(id, Date.now());
+    if (cache.escritos.size > 2000) cache.escritos.delete(cache.escritos.keys().next().value);
 
     res.json({
       ok: true,
@@ -2698,6 +2727,22 @@ function montarPreventivo(app, opciones) {
       // un nivel de empresa sin empresa cargada nadie lo puede hacer: se avisa
       falta_empresa: !!(hayExterno && !empresa),
     });
+  }));
+
+  // --- doble control: ¿las altas quedaron en la planilla? ---------------
+  // La app pregunta por las altas que mandó hasta que la planilla las confirma.
+  app.get(`${base}/verificar`, auth, asinc(async (req, res) => {
+    const ids = norm(req.query.ids).toUpperCase().split(',').map((x) => x.trim())
+      .filter(Boolean).slice(0, 50);
+    if (!ids.length) return res.status(400).json({ ok: false, error: 'Falta ids' });
+    await datos(false);
+    const estados = {};
+    for (const id of ids) estados[id] = estadoVerificacion(id);
+    const hayPendiente = Object.values(estados).includes('pendiente');
+    if (hayPendiente && !cache.cargando && Date.now() - cache.crudo.inicio >= ESPERA_VERIFICAR_MS) {
+      releer().catch((e) => console.error('[preventivo] relectura para verificar:', e.message));
+    }
+    res.json({ ok: true, estados, leyendo: !!cache.cargando });
   }));
 
   // --- corrección de ubicación / baja -----------------------------------
