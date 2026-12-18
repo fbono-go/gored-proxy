@@ -1445,6 +1445,7 @@ function equipoConEstado(d, eq, mapaEstado, alcance) {
     capacidad: norm(eq.capacidad),
     datos: datosDeEquipo(d, eq),   // respuestas a las preguntas del alta del tipo
     motivo_baja: norm(eq.motivo_baja),
+    notas: norm(eq.notas),
     ref_consumo_a: norm(eq.ref_consumo_a),   // valor único o lista "18;18;14"
     ref_capacitor_uf: norm(eq.ref_capacitor_uf),
     umbrales: parseJson(eq.umbrales_json),
@@ -3382,6 +3383,26 @@ function montarPreventivo(app, opciones) {
     const ajeno = ajenoParaProveedor(d, eq, p);
     if (ajeno) return res.status(403).json({ ok: false, error: ajeno, ajeno: true });
 
+    // El supervisor es quien aprueba: lo que edita se aplica en el acto, sea del
+    // tipo que sea, y queda registrado igual en `cambios` con su nombre.
+    const supervisor = norm(p.rol).toLowerCase() === 'supervisor';
+    const esDirecto = (campo) => supervisor || CAMPOS_DIRECTOS.has(campo);
+    const motivoDecision = supervisor ? 'Edición del supervisor' : 'Corrección directa del técnico';
+    if (supervisor && campos.tipo !== undefined) {
+      // el tipo sale del prefijo de la etiqueta y de él cuelgan el plan y las preguntas del alta
+      return res.status(400).json({ ok: false, error: 'El tipo de equipo no se cambia: lo define la etiqueta.' });
+    }
+    if (supervisor && campos.equipo_padre !== undefined) {
+      campos.equipo_padre = norm(campos.equipo_padre).toUpperCase();
+      if (campos.equipo_padre && !d.porEquipo.has(campos.equipo_padre)) {
+        return res.status(400).json({ ok: false, error: `No existe el equipo ${campos.equipo_padre}` });
+      }
+    }
+    if (supervisor && campos.institucion_id !== undefined) {
+      const cruzada = etiquetaAjena(equipoId, campos.institucion_id, campos.institucion);
+      if (cruzada) return res.status(400).json({ ok: false, error: cruzada });
+    }
+
     const aplicados = [];
     const pendientes = [];
     const directos = {};
@@ -3425,7 +3446,7 @@ function montarPreventivo(app, opciones) {
             estado: 'aprobado',
             decidido_por: quien,
             fecha_decision: ahoraLocal(),
-            motivo_decision: 'Corrección directa del técnico',
+            motivo_decision: motivoDecision,
           };
           await llamarSheets({ accion: 'cambio', cambio: fila });
           aplicarLocal(d, { cambio: fila });
@@ -3460,17 +3481,19 @@ function montarPreventivo(app, opciones) {
         motivo: norm(p.motivo),
         solicitado_por: quien,
         rol: norm(p.rol),
-        estado: CAMPOS_DIRECTOS.has(campo) ? 'aprobado' : 'pendiente',
-        decidido_por: CAMPOS_DIRECTOS.has(campo) ? quien : '',
-        fecha_decision: CAMPOS_DIRECTOS.has(campo) ? ahoraLocal() : '',
-        motivo_decision: CAMPOS_DIRECTOS.has(campo) ? 'Corrección directa del técnico' : '',
+        estado: esDirecto(campo) ? 'aprobado' : 'pendiente',
+        decidido_por: esDirecto(campo) ? quien : '',
+        fecha_decision: esDirecto(campo) ? ahoraLocal() : '',
+        motivo_decision: esDirecto(campo) ? motivoDecision : '',
       };
 
       await llamarSheets({ accion: 'cambio', cambio: fila });
       aplicarLocal(d, { cambio: fila });
 
-      if (CAMPOS_DIRECTOS.has(campo)) {
-        directos[campo] = nuevo;
+      if (esDirecto(campo)) {
+        // cambiar de empresa es también cambiar de política: propio o externo
+        if (campo === 'empresa') Object.assign(directos, valoresDeEmpresa(nuevo));
+        else directos[campo] = nuevo;
         aplicados.push(campo);
       } else {
         pendientes.push({ campo, anterior, nuevo, cambio_id: fila.cambio_id });
@@ -3490,8 +3513,21 @@ function montarPreventivo(app, opciones) {
       }
       if (Object.keys(directos).length) {
         const equipoMod = Object.assign({ equipo_id: equipoId }, directos);
-        await llamarSheets({ accion: 'editar_equipo', equipo: equipoMod, estado: null });
-        aplicarLocal(d, { equipo: equipoMod });
+        // cambiar la periodicidad recalcula el vencimiento sobre el último preventivo hecho
+        let estado = null;
+        const est = directos.periodicidad_dias !== undefined ? d.porEstado.get(equipoId) : null;
+        const ultimo = est ? norm(est.ultimo_preventivo) : '';
+        if (ultimo) {
+          const nuevoVenc = vencimientoDe(ultimo, num(directos.periodicidad_dias));
+          estado = Object.assign({}, est, {
+            proximo_venc: nuevoVenc,
+            semaforo: semaforoDe(nuevoVenc, ultimo),
+            actualizado: ahoraLocal(),
+          });
+          delete estado._fila;
+        }
+        await llamarSheets({ accion: 'editar_equipo', equipo: equipoMod, estado });
+        aplicarLocal(d, { equipo: equipoMod, estado });
       }
     }
 
