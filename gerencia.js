@@ -405,7 +405,7 @@ function montar(app, opts) {
     const desde = new Date(H.actualizado - 120e3).toISOString();
     const inicio = Date.now();
     for (let n = 1; n <= 20; n++) {
-      const d = await pedirJson(`${zammadUrl}/api/v1/tickets/search?query=${encodeURIComponent('updated_at:>' + desde)}&page=${n}&per_page=200&sort_by=updated_at&order_by=desc`);
+      const d = await pedirJson(`${zammadUrl}/api/v1/tickets/search?query=${encodeURIComponent(`updated_at:[${desde} TO *]`)}&page=${n}&per_page=200&sort_by=updated_at&order_by=desc`);
       const ids = (d && d.tickets) || [], porId = (d && d.assets && d.assets.Ticket) || {};
       Object.entries((d && d.assets && d.assets.User) || {}).forEach(([id, u]) => H.usuarios.set(Number(id), { firstname: u.firstname, lastname: u.lastname, email: u.email, role_ids: u.role_ids }));
       ids.forEach((id) => { if (porId[id] && ms(porId[id].created_at) >= Date.parse(H.desde)) guardar(porId[id]); });
